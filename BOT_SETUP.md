@@ -2,11 +2,11 @@
 
 This guide is for a Grok Bot (or another AI assistant) setting up **Grok Usage** for someone who is not a programmer.
 
-**Do the work yourself.** Use your own tools to download the program, install what it needs, write the config files, open the window, and (if you set one up) schedule the background updater. Do not ask the person to open a terminal, type commands, edit files, or install anything by hand.
+**Do the work yourself.** Use your own tools to detect their operating system, install what is needed, download the program, create a launcher, and open the window. Do not ask them to open a terminal, type commands, edit files, or install anything by hand.
 
-**The only thing they should do** is paste a grok.com sign-in value (a cookie) into the Grok Usage window, after you walk them through finding it with the wording below. Never ask them to paste that cookie, or any key, into the chat. Never print, log, or save secrets in a place they might share.
+**The only thing they should do** is paste a grok.com sign-in value (a cookie) into the Grok Usage window, after you walk them through finding it with the wording in section 2. Never ask them to paste that cookie, or any key, into the chat. Never print, log, or save secrets in a place they might share.
 
-Talk to them in plain language. Do not use jargon in messages they will read. Do not read this file aloud. Use the "What to say" lines as written, or something just as simple.
+Talk to them in plain language. Do not use jargon in messages they will read. Do not read this file aloud. Use the "What to say" lines as written, or something just as simple. Exact commands belong only in the "For you (the bot)" blocks and in the notes at the end.
 
 ---
 
@@ -16,13 +16,14 @@ Grok Usage is a small desktop window that shows how much of their weekly Grok us
 
 You will:
 
-1. Download the program and get it ready on their computer.
+1. Detect their operating system and get the program ready (Python with the window toolkit, the app files, a launcher with the icon).
 2. Open the Grok Usage window for them.
 3. Walk them, one small step at a time, through copying a sign-in cookie from grok.com and pasting it into that window (not into chat).
 4. Check that the window is showing their usage, and tell them how to open it again later.
-5. Optionally set a quiet background updater so the numbers stay fresh. Do this yourself; they do not need to help.
 
 A Management API key is optional. Do not ask for one during first setup. The cookie is enough to get the window working.
+
+**Do not set up a hidden 5-minute background refresh for a normal desktop install.** The app itself does not poll. It fetches once when the window opens, and again only when they click Refresh. A background collector is optional later, and only if they clearly want always-on updates or already have an always-on machine for that (see section 4).
 
 ---
 
@@ -33,29 +34,200 @@ A Management API key is optional. Do not ask for one during first setup. The coo
 - Never print, log, or commit secrets. If a tool might echo a secret, do not use that path.
 - If you write a config or env file, put it only on their machine, keep it private, and never put the cookie or a key in chat or in a shared folder.
 - If something fails, fix it yourself or explain the problem in plain language. Do not hand them a command to try.
-- If the GitHub repository is still private, pause and tell them you cannot download it yet, instead of asking them to clone it by hand.
+- If a step shows an installer or password prompt on their screen, ask them only to click Approve or to enter the password in that prompt — never to type a command.
+- If the GitHub repository is still private, an unauthenticated zip download will fail (often a 404). Do not ask them to clone it by hand. Pause and tell them you cannot download it yet, or use an authenticated GitHub download if you already have access.
 
 ---
 
 ## 1. Get the program ready (do this yourself)
 
-Download or copy the project from `https://github.com/Zaaphod/grok-usage` onto their computer, in a normal folder they can keep (for example a `Grok Usage` folder in their user profile or Documents). Do not put secrets in that folder in a way that would be easy to share later.
+Start with a short, plain message:
 
-Then, still yourself:
+> I'm going to set up Grok Usage on your computer. You won't need to type any commands. I'll let you know when the window is open.
 
-- Make sure Python 3.10 or newer is installed (3.9 is enough for the collector only). If it is missing, install it for them, including `tcl/tk` on macOS or Linux so the window can open.
-- Install the Python packages listed in `requirements.txt` (`requests` and `matplotlib`; Pillow is optional and makes the window icon look nicer).
-- Copy `config.example.json` to `config.json` next to `grok_usage.py`. Leave secrets out of it. Fill in only non-secret paths if you already know them (for example a snapshot folder). You can set `xai_team_id` later if they ever add a Management key; skip it for now.
-- Start the app so a window appears on their screen:
-  - Windows: launch with `pythonw` so no extra console window stays open.
-  - macOS or Linux: launch with `python3`.
-- On Windows, a Start menu shortcut named **Grok Usage** may appear. That is fine.
+Then detect the OS and follow the matching subsection. After the window is open, go to section 2.
 
-If the window cannot open (for example tkinter is missing), fix that yourself, then try again.
+Shared steps on every OS:
 
-When the window is open, tell them:
+1. Detect Windows, macOS, or Linux (including Raspberry Pi).
+2. Install Python 3.10 or newer, with tkinter, if it is missing or cannot open a window (`import tkinter` must work).
+3. Download the zip, not git: `https://github.com/Zaaphod/grok-usage/archive/refs/heads/main.zip`
+4. Extract it into the per-OS folder below. The zip unpacks a `grok-usage-main` folder; unwrap it so `grok_usage.py`, `grok-usage.ico`, and `grok-usage-icon.png` sit in the install folder itself.
+5. Create a virtual environment in that folder (recommended) and install `requirements.txt` into it. tkinter is not a pip package; it has to come from the Python install in step 2. Pillow is optional and makes the window icon look nicer.
+6. Copy `config.example.json` to `config.json` next to `grok_usage.py`. Leave secrets out of it.
+7. Create a launcher with the icon, as described for that OS. On Windows, launch the app first and see whether it already created a Start menu shortcut.
+8. Do **not** create a 5-minute scheduled task as part of this default setup.
+9. Open the app, confirm the window appeared, then continue with the cookie walkthrough.
+
+### 1.1 Windows
+
+**Install folder:** `%LOCALAPPDATA%\Programs\GrokUsage`
+
+**For you (the bot) — Python, if missing**
+
+Check `py -3 -c "import sys, tkinter; print(sys.version)"` or `python -c "import sys, tkinter; print(sys.version)"`. You need 3.10+ with tkinter.
+
+Preferred:
+
+```
+winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements --disable-interactivity
+```
+
+The official Python 3.12 winget package includes tcl/tk. After it finishes, refresh the process PATH from the Machine and User environment values, then verify `import tkinter` again.
+
+If winget is not available or fails, use a silent python.org installer that includes tcl/tk. Download the current 3.12 Windows installer that matches the PC (`amd64` or `arm64`) and run it with:
+
+```
+python-3.12.x-amd64.exe /quiet InstallAllUsers=0 PrependPath=1 Include_tcltk=1 Include_pip=1 Include_launcher=1 Include_test=0 SimpleInstall=1
+```
+
+Use the `arm64` installer on ARM PCs. `Include_tcltk=1` is required. Then refresh PATH and verify tkinter.
+
+**For you (the bot) — download, venv, packages**
+
+```
+$zip = "$env:TEMP\grok-usage-main.zip"
+$dest = "$env:LOCALAPPDATA\Programs\GrokUsage"
+Invoke-WebRequest -Uri "https://github.com/Zaaphod/grok-usage/archive/refs/heads/main.zip" -OutFile $zip
+# If this 404s, the repo is still private; stop and say so. Do not ask them to clone it.
+New-Item -ItemType Directory -Force -Path $dest | Out-Null
+Expand-Archive -Path $zip -DestinationPath "$env:TEMP\grok-usage-extract" -Force
+# Unwrap grok-usage-main so grok_usage.py is directly in $dest
+Copy-Item -Recurse -Force "$env:TEMP\grok-usage-extract\grok-usage-main\*" $dest
+py -3 -m venv "$dest\.venv"
+& "$dest\.venv\Scripts\python.exe" -m pip install -U pip
+& "$dest\.venv\Scripts\python.exe" -m pip install -r "$dest\requirements.txt"
+Copy-Item "$dest\config.example.json" "$dest\config.json" -ErrorAction SilentlyContinue
+```
+
+Do not overwrite an existing `config.json` that already has their settings.
+
+**For you (the bot) — launch, then the Start menu shortcut**
+
+Start the window with no extra console:
+
+```
+& "$dest\.venv\Scripts\pythonw.exe" "$dest\grok_usage.py"
+```
+
+On Windows, the app itself tries to create a Start menu shortcut the first time it launches (`ensure_start_menu_shortcut` in `grok_usage.py`). It writes `Grok Usage.lnk` to the all-users Start menu (`%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs\Grok Usage.lnk`) if this process can write there; otherwise it writes the same name in the per-user Start menu (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\Grok Usage.lnk`). The shortcut uses `pythonw.exe` next to the current interpreter (so a venv launch will point at the venv), the working directory is the script folder, and the icon is `grok-usage.ico` when that file is present. It would use `Run-GrokUsage.vbs` only if that file existed next to the script; this repository does not include that file, so the shortcut target is pythonw plus `grok_usage.py`.
+
+After the window is open, check those two `.lnk` paths. If one exists and points at this install, do **not** create a second shortcut.
+
+If neither shortcut was created, make a per-user Start menu shortcut yourself: target = the venv `pythonw.exe`, arguments = the quoted path to `grok_usage.py`, working directory = the install folder, icon = `grok-usage.ico`.
+
+Then go to section 2.
+
+### 1.2 macOS
+
+**Install folder:** `~/Applications/Grok Usage` (create `~/Applications` if needed)
+
+**For you (the bot) — Python, if missing**
+
+Check `python3 -c "import sys, tkinter; print(sys.version)"`. You need 3.10+ with tkinter.
+
+Preferred, if Homebrew is already there:
+
+```
+brew install python-tk@3.12
+```
+
+(or the current `python-tk` formula). Then verify `import tkinter` with the Homebrew `python3`.
+
+If Homebrew is not available, use the official python.org macOS installer, which includes Tcl/Tk. If a graphical installer or password prompt appears, ask them only to approve it.
+
+**For you (the bot) — download, venv, packages**
+
+```
+DEST="$HOME/Applications/Grok Usage"
+ZIP="/tmp/grok-usage-main.zip"
+curl -L "https://github.com/Zaaphod/grok-usage/archive/refs/heads/main.zip" -o "$ZIP"
+# If this 404s, the repo is still private; stop and say so.
+mkdir -p "$DEST"
+unzip -o "$ZIP" -d /tmp/grok-usage-extract
+# Unwrap grok-usage-main so grok_usage.py is directly in $DEST
+rsync -a "/tmp/grok-usage-extract/grok-usage-main/" "$DEST/"
+python3 -m venv "$DEST/.venv"
+"$DEST/.venv/bin/python" -m pip install -U pip
+"$DEST/.venv/bin/python" -m pip install -r "$DEST/requirements.txt"
+cp -n "$DEST/config.example.json" "$DEST/config.json"
+```
+
+**For you (the bot) — launcher with the icon**
+
+Create a small app at `~/Applications/Grok Usage.app`, or a `Grok Usage.command` in `~/Applications` if you cannot build the app bundle. Prefer the `.app`.
+
+A minimal `Grok Usage.app`:
+
+- `Contents/MacOS/Grok Usage` — an executable script that `cd`s to the install folder and runs `.venv/bin/python grok_usage.py`.
+- `Contents/Info.plist` — `CFBundleName` and `CFBundleDisplayName` are `Grok Usage`; `CFBundleIdentifier` can be `com.grokusage.viewer`; `CFBundleIconFile` is `AppIcon` if you create an icns.
+- Icon: convert `grok-usage-icon.png` to `Contents/Resources/AppIcon.icns` with `sips` and `iconutil` when those tools exist. If you cannot make an icns, a `.command` plus the PNG is fine; make the `.command` executable.
+
+Example `.command` body (only if you are not making an `.app`):
+
+```
+#!/bin/bash
+DEST="$HOME/Applications/Grok Usage"
+exec "$DEST/.venv/bin/python3" "$DEST/grok_usage.py"
+```
+
+Open the app with `open "~/Applications/Grok Usage.app"` (or the `.command`). Then go to section 2.
+
+### 1.3 Linux and Raspberry Pi
+
+**Install folder:** `~/.local/opt/grok-usage`
+
+**For you (the bot) — Python, if missing**
+
+Check `python3 -c "import sys, tkinter; print(sys.version)"`. You need 3.10+ with tkinter (3.9 is enough only if you are installing the collector by itself).
+
+- Debian, Ubuntu, and Raspberry Pi OS: `sudo apt-get update && sudo apt-get install -y python3 python3-venv python3-pip python3-tk`
+- Fedora / RHEL: `sudo dnf install -y python3 python3-pip python3-tkinter`
+- Arch: `sudo pacman -S --noconfirm python python-pip python-virtualenv tk`
+
+If `sudo` shows a password prompt, ask them only to enter the password in that prompt. Then verify `import tkinter`.
+
+**For you (the bot) — download, venv, packages**
+
+```
+DEST="$HOME/.local/opt/grok-usage"
+ZIP="/tmp/grok-usage-main.zip"
+curl -L "https://github.com/Zaaphod/grok-usage/archive/refs/heads/main.zip" -o "$ZIP"
+# If this 404s, the repo is still private; stop and say so.
+mkdir -p "$DEST"
+unzip -o "$ZIP" -d /tmp/grok-usage-extract
+rsync -a "/tmp/grok-usage-extract/grok-usage-main/" "$DEST/"
+python3 -m venv "$DEST/.venv"
+"$DEST/.venv/bin/python" -m pip install -U pip
+"$DEST/.venv/bin/python" -m pip install -r "$DEST/requirements.txt"
+cp -n "$DEST/config.example.json" "$DEST/config.json"
+```
+
+**For you (the bot) — desktop launcher with the icon**
+
+Write `~/.local/share/applications/grok-usage.desktop` (create the folder if needed), using their real home path, not a placeholder:
+
+```
+[Desktop Entry]
+Type=Application
+Name=Grok Usage
+Comment=Grok usage dashboard
+Exec=/home/USER/.local/opt/grok-usage/.venv/bin/python /home/USER/.local/opt/grok-usage/grok_usage.py
+Path=/home/USER/.local/opt/grok-usage
+Icon=/home/USER/.local/opt/grok-usage/grok-usage-icon.png
+Terminal=false
+Categories=Utility;
+```
+
+Mark the file executable. Run `update-desktop-database ~/.local/share/applications` if that command exists. Then start the app with the venv `python` (same Exec line) so the window appears, and go to section 2.
+
+### After the window is open
+
+Tell them:
 
 > I've set up Grok Usage and opened it on your computer. You should see a window titled Grok Usage. Next I'll help you connect it to your grok.com account. You won't need to type any commands. The only thing you'll do is copy a sign-in value from your browser and paste it into that window — not into this chat.
+
+Then continue with section 2.
 
 ---
 
@@ -121,21 +293,23 @@ Do not ask them to run a test command. If you want an extra check, run `python3 
 
 ---
 
-## 4. Optional: keep the numbers fresh in the background
+## 4. Optional: a background collector (skip for a normal desktop install)
 
-Do this yourself after the window is working, unless they ask you not to. Tell them in plain language what you are doing, and do not ask them to help.
+**Default: skip this section.** The desktop app does not auto-refresh or poll usage data. It fetches once at startup and again only when the person clicks Refresh. For a normal computer, that is enough. Do not create a hidden 5-minute Task Scheduler job, launchd agent, cron line, or systemd timer unless they clearly ask for always-on updates, or they already have an always-on machine (a NAS, a Raspberry Pi, or a computer that stays on) and want a snapshot waiting when they open the window.
 
-> I'll also set this to quietly refresh in the background every few minutes, so the numbers stay up to date. You don't have to do anything for that.
+If you do set one up, do it yourself and tell them in plain language:
 
-On their computer (or on a small always-on machine they already have, if that is clearly a better place):
+> I'll also set this to quietly refresh in the background every few minutes, so the numbers stay up to date even when the window is closed. You don't have to do anything for that.
 
-- Copy `collector.env.example` to a private env file that is **not** in a shared or easily published folder. Lock down the file permissions (on Windows, keep it in their user profile; on macOS or Linux, mode 600).
-- Put the cookie into that file using the collector's `--update-cookie` option, reading the value from stdin. Never print it. Only do this if you already have a safe local way to pass the value; otherwise let the collector wait until the viewer has a stored cookie you can transfer safely, or skip the collector and let the window fetch live on its own.
+Then, only with your own tools:
+
+- Copy `collector.env.example` to a private env file that is **not** in a shared or easily published folder. On Windows, keep it in their user profile; on macOS or Linux, mode 600.
+- Put the cookie into that file with the collector's `--update-cookie` option, reading the value from stdin. Never print it. Only do this if you already have a safe local way to pass the value.
 - Do not put a Management key in unless they later choose to add one.
-- Schedule a hidden run about every five minutes (Task Scheduler on Windows, cron or a systemd timer on macOS/Linux, or the NAS/TrueNAS job tools if you are using a NAS). Keep the window hidden. Pass `--once --config` with the private env file.
-- Point the viewer's `snapshot_dir` at the folder where the collector publishes `usage.sqlite` and the status file, if you are using a collector.
+- Schedule the **collector** script, not the desktop window: `grok_usage_collector.py --once --config /path/to/collector.env` every 5 minutes, hidden (see the notes at the end for per-OS commands). The collector will not run unless you pass `--once` or one of its other action flags.
+- Point the viewer's `snapshot_dir` at the folder where the collector publishes `usage.sqlite` and `collector-status.json`.
 
-If setting up a collector would require them to do extra work (new machines, new accounts, routers, or SSH keys they do not already have), skip it and leave the window fetching live data itself. Tell them the window is ready, and that you can add a background updater later if they want.
+If this would require new machines, new accounts, or SSH keys they do not already have, skip it.
 
 ---
 
@@ -147,17 +321,28 @@ Do not bring this up during first setup. If they later want extra daily totals f
 
 ## 6. If they want it removed
 
-Do the removal yourself. Then tell them, in plain language, that it is gone.
+Do the removal yourself. Then tell them, in plain language, that it is gone. Nothing here requires a restart of their computer.
 
-- Stop and remove any scheduled background updater you created.
-- Delete the collector env file and the live database or log folder you created (this also removes the collector's stored cookie or key).
-- Remove any published snapshot folder, or leave it if they still want the history.
-- For the window: remove the Start menu shortcut if you created one (`Grok Usage.lnk`). If they want a full wipe, also remove the state folder (`%LOCALAPPDATA%\GrokUsage` or `~/.local/share/grok-usage`) and the settings folder (`%APPDATA%\Grok Usage` or `~/.config/grok-usage`). That removes the local cookie, any saved key, usage history, and window size.
-- Unset `XAI_MANAGEMENT_KEY` and `GROK_USAGE_TEAM_ID` if you set them.
-- Uninstall Python packages only if you installed them solely for this project.
-- You can then delete the folder you downloaded the program into.
+**On every OS:** stop and remove any background collector you created; delete its private env file and any live database or log folder you created (that also removes the collector's stored cookie or key); remove a published snapshot folder, or leave it if they still want the history. Unset `XAI_MANAGEMENT_KEY` and `GROK_USAGE_TEAM_ID` if you set them. Uninstall Python itself only if you installed it solely for this project.
 
-Nothing here requires a restart of their computer.
+**Windows**
+
+- Delete the Start menu shortcut(s) you found or created: `%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs\Grok Usage.lnk` and/or `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Grok Usage.lnk`.
+- Delete the install folder `%LOCALAPPDATA%\Programs\GrokUsage`.
+- If you created a scheduled collector task, delete it (for example the task name you chose, such as `Grok Usage collector`).
+- If they want a full wipe, also delete the state folder `%LOCALAPPDATA%\GrokUsage` (cookie, usage history, logs) and the settings folder `%APPDATA%\Grok Usage` (window size and layout).
+
+**macOS**
+
+- Delete `~/Applications/Grok Usage.app` and/or `~/Applications/Grok Usage.command`, and the install folder `~/Applications/Grok Usage`.
+- If you created a LaunchAgent, unload and delete it (for example `~/Library/LaunchAgents/com.grokusage.collector.plist`).
+- If they want a full wipe, also delete `~/.local/share/grok-usage` (or `$XDG_DATA_HOME/grok-usage`) and `~/.config/grok-usage` (or `$XDG_CONFIG_HOME/grok-usage`).
+
+**Linux and Raspberry Pi**
+
+- Delete `~/.local/share/applications/grok-usage.desktop` and the install folder `~/.local/opt/grok-usage`.
+- If you created a systemd user timer or a cron line, disable and remove it.
+- If they want a full wipe, also delete `~/.local/share/grok-usage` (or `$XDG_DATA_HOME/grok-usage`) and `~/.config/grok-usage` (or `$XDG_CONFIG_HOME/grok-usage`).
 
 ---
 
@@ -165,14 +350,26 @@ Nothing here requires a restart of their computer.
 
 These are the technical details you may need. Keep them out of messages to the person.
 
+**Why there is no default 5-minute task.** In `grok_usage.py` the GUI section states: "No auto-refresh or polling of usage data. Fetch once at startup and again only when the user clicks Refresh." The one-minute `after()` timer only updates the "Last refreshed" age label; it does not touch the network. `SNAPSHOT_FRESH_SEC` (default 20 minutes) is only about whether a collector snapshot is fresh enough to open without a live fetch. The collector script has no built-in scheduler; it exits with an error unless you pass `--once`, `--status`, `--update-cookie`, `--update-key`, or `--seed`.
+
+**If you do schedule a collector.** Run only `grok_usage_collector.py --once --config /path/to/collector.env` every 5 minutes, hidden. Do not schedule the desktop app.
+
+- Windows: a hidden Task Scheduler task, `/SC MINUTE /MO 5`, running the venv `pythonw.exe` (not `python.exe`) with those arguments so no console flashes. Set the working directory to the install folder and Hidden = true (task XML, or the equivalent in the Task Scheduler COM API).
+- macOS: a LaunchAgent in `~/Library/LaunchAgents/` with `StartInterval` 300 and `ProgramArguments` pointing at the venv Python, the collector script, `--once`, and `--config`.
+- Linux: a systemd user timer (`OnCalendar=*:0/5`) or a user crontab line `*/5 * * * *` with the same command; discard stdout/stderr if you do not want mail.
+
+**Windows shortcut behavior (from the code).** `main()` calls `ensure_start_menu_shortcut()` on every normal launch, including `--no-gui`. It is a no-op on non-Windows. All-users path is preferred when writable; it will not also create a per-user duplicate if the all-users shortcut already exists. `Set-LnkAppUserModelId.ps1` is used only if that helper is present next to the script; this repository does not include it, so pinning the taskbar icon may not get an AppUserModelID unless you add one yourself. Default `APP_USER_MODEL_ID` is `GrokUsage.App` and can be set in config.
+
 **Requirements.** Viewer: Python 3.10+, `requests`, `matplotlib`, `tkinter`. Collector: Python 3.9+ and `requests` only. See `README.md` for Windows-only conveniences (DPAPI cookie storage, Start menu shortcut, taskbar id, toasts). On macOS/Linux the cookie and optional key are mode-600 files under the state directory.
 
-**Config and secrets.** Paths, team id, SSH host, and the optional notify hook come from `config.json` and/or environment variables. `GROK_USAGE_CONFIG` can point at the config file. The cookie lives in the user state directory, not in git. On Windows it is DPAPI-encrypted; elsewhere it is a mode-600 file. `--update-cookie` and `--update-key` on the collector read from stdin and never print the value.
+**Paths.** State (usage.sqlite, logs, cookie): `%LOCALAPPDATA%\GrokUsage` or `~/.local/share/grok-usage`. UI settings (window size, not secrets): `%APPDATA%\Grok Usage\settings.json` or `~/.config/grok-usage/settings.json`. Overrides: `GROK_USAGE_STATE_DIR`, `GROK_USAGE_SETTINGS_DIR`, `GROK_USAGE_CONFIG`.
 
-**Launch.** `pythonw grok_usage.py` on Windows; `python3 grok_usage.py` elsewhere. `--no-gui` writes charts and `dashboard.html` under `output/` without a window. `--settings-file` and `--config` are available if you need them.
+**Config and secrets.** Paths, team id, SSH host, and the optional notify hook come from `config.json` and/or environment variables. The cookie lives in the user state directory, not in git. On Windows it is DPAPI-encrypted; elsewhere it is a mode-600 file. `--update-cookie` and `--update-key` on the collector read from stdin and never print the value.
 
-**Collector flags.** `--once --config /path/to/collector.env`. Status files: `ok`, `auth`, `backoff`. Auth failures after `FAIL_THRESHOLD` should surface in the app as an expired cookie, which you resolve by walking them through section 2 again.
+**Launch and flags.** Windows viewer: venv `pythonw.exe grok_usage.py`. macOS/Linux viewer: venv `python3 grok_usage.py`. `--no-gui` writes charts and `dashboard.html` under `output/` without a window (you can use this to verify). `--force-fetch` skips a collector snapshot and fetches from grok.com incrementally. `--config` and `--settings-file` are available if you need them.
 
-**Verification you can run yourself.** First collector run, or the viewer after a cookie paste, should show weekly totals. If SSH control is configured, **Run now** should update the status line and **Update cookie** should report success without showing the cookie.
+**Collector flags.** `--once --config /path/to/collector.env`. Status kinds include `ok`, `auth`, and `backoff`. Auth failures after `FAIL_THRESHOLD` should surface in the app as an expired cookie, which you resolve by walking them through section 2 again.
+
+**Verification you can run yourself.** After a cookie paste, the window should show weekly totals. `python3 grok_usage.py --no-gui` should exit 0 when data is available. If SSH control is configured, **Run now** should update the status line and **Update cookie** should report success without showing the cookie.
 
 **Safety.** This repository must not contain cookies, keys, tokens, IPs, hostnames, or personal paths. If you ever need to copy a secret, do it through a local prompt, a local form, or stdin — never through chat.
