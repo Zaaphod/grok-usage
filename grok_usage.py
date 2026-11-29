@@ -3123,6 +3123,25 @@ def fig_to_png(fig) -> bytes:
     return buf.getvalue()
 
 
+def legend_above(ax, handles, max_cols: int = 6) -> None:
+    """Put the legend outside the plot, just above the axes (under the title).
+
+    One row when it fits (up to max_cols entries), otherwise as many columns as
+    needed for two rows. The title is padded up by the legend's height so
+    tall bars can never run into the legend and nothing overlaps the title.
+    """
+    handles = list(handles or [])
+    if not handles:
+        return
+    n = len(handles)
+    ncol = n if n <= max_cols else -(-n // 2)
+    rows = -(-n // ncol)
+    ax.legend(handles=handles, loc="lower center", bbox_to_anchor=(0.5, 1.0), ncol=ncol,
+              fontsize=8, frameon=False, borderaxespad=0.4, columnspacing=1.4,
+              handlelength=1.6, handletextpad=0.5)
+    ax.set_title(ax.get_title(), pad=10 + 15 * rows)
+
+
 def chart_week_budget(model: dict):
     """This week's budget: one bar per 24h day starting at the reset time."""
     apply_dark_rc()
@@ -3269,12 +3288,7 @@ def chart_week_budget(model: dict):
     if model["days_left"]:
         handles.append(Line2D([0], [0], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5,
                               label=f"Adjusted  {model['adjusted']:.1f}%"))
-    if len(handles) > 6:
-        # Two-column legend: add headroom so it sits above the bars and lines.
-        lo, hi = ax.get_ylim()
-        ax.set_ylim(lo, hi * 1.4)
-    ax.legend(handles=handles, loc="upper right", fontsize=8, framealpha=0.9,
-              ncol=2 if len(handles) > 6 else 1)
+    legend_above(ax, handles)
     fig.tight_layout()
     return fig
 
@@ -3749,7 +3763,7 @@ def chart_tokens_per_day(model: dict):
     ax.margins(y=0.08)
     ax.set_ylabel("Tokens (millions)")
     ax.set_title(model.get("title") or "Tokens per day")
-    ax.legend(handles=handles, loc="upper left", fontsize=8, ncol=len(handles) or 1)
+    legend_above(ax, handles)
     ax.grid(True, axis="y", alpha=0.35)
     # First and last labels, plus about six in between.
     step = max(1, (len(rows) - 1) // 7)
@@ -3806,7 +3820,7 @@ def chart_dollars_per_day(model: dict):
     ax.margins(y=0.08)
     ax.set_ylabel("Dollars")
     ax.set_title(model.get("title") or "Dollars per day")
-    ax.legend(handles=handles, loc="upper left", fontsize=8, ncol=len(handles))
+    legend_above(ax, handles)
     ax.grid(True, axis="y", alpha=0.35)
     labels = [r["label"] for r in rows]
     step = max(1, (len(rows) - 1) // 7)
