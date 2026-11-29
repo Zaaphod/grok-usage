@@ -29,8 +29,6 @@ The only thing I should do is paste my grok.com cookie into the Grok Usage app, 
 When you're done, tell me in plain language that it's ready and how I can open it again later. If I ever want it removed, follow the undo steps in BOT_SETUP and do that yourself too.
 ```
 
-If the repository is still private, share access with the account that will download it, or wait until it is public.
-
 ## Requirements
 
 **Viewer (`grok_usage.py`):** Python 3.10+, `requests`, `matplotlib`, and `tkinter`. Pillow is optional (nicer window icon).
