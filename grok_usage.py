@@ -2571,8 +2571,15 @@ def day_in_week(day: str, wstart: datetime, wend: datetime) -> bool:
 WEEK_BUILD = "#2f9e6b"
 WEEK_BOT = "#9fd9b5"
 WEEK_API = "#5bb8a8"
-WEEK_CURSOR = "#4fc3f7"  # sky blue: Cursor (stack segments, legend chips, Cached share line)
-WEEK_CHAT = "#b48ef0"    # violet: Grok Chat (stack segments, legend chips, Cached share line)
+# This week's budget: every source has a greenish under-target shade and a
+# reddish over-target shade, like Build (dark) / Bot (light).
+#   under: Build #2f9e6b sea green, Bot #9fd9b5 mint, Chat #c5e84a yellow-green, Cursor #3cc7c0 turquoise
+#   over:  Build #b33a3a dark red, Bot #e08a8a salmon, Chat #f2709c rose,         Cursor #ff6a2b vermilion
+WEEK_CHAT = "#c5e84a"         # Grok Chat, under target (also legend chips and the Cached share line)
+WEEK_CURSOR = "#3cc7c0"       # Cursor, under target (also legend chips and the Cached share line)
+WEEK_OVER_CHAT = "#f2709c"    # Grok Chat, over target
+WEEK_OVER_CURSOR = "#ff6a2b"  # Cursor, over target
+STACK_CURSOR = "#4fc3f7"      # Cursor on Tokens/Dollars per day (turquoise would blur into Build teal there)
 WEEK_OTHER = "#6b6967"   # grey: anything that is not Build, Bot, Chat or Cursor
 WEEK_OVER_BUILD = "#b33a3a"
 WEEK_OVER_BOT = "#e08a8a"
@@ -2613,8 +2620,8 @@ BUDGET_OVER = {
     "grok-build": WEEK_OVER_BUILD,
     "grok-bot": WEEK_OVER_BOT,
     "grok-api": WEEK_OVER_API,
-    "cursor": WEEK_OVER_OTHER,
-    "grok-chat": WEEK_OVER_OTHER,
+    "cursor": WEEK_OVER_CURSOR,
+    "grok-chat": WEEK_OVER_CHAT,
 }
 
 
@@ -3176,10 +3183,11 @@ def chart_week_budget(model: dict):
         if bot_part == 0.0 and not split:
             bot_part, other_part = rest, 0.0  # no split known: keep the old light segment
         y = 0.0
-        # Build and Bot carry the green/red over-target shading; Chat, Cursor and
-        # Other keep their own colors so they stay identifiable.
+        # Like Build (dark) / Bot (light), Chat and Cursor switch from their green
+        # shade to their own red shade on an over-target day. Other stays grey.
+        chat_col, cur_col = (WEEK_OVER_CHAT, WEEK_OVER_CURSOR) if over_target else (WEEK_CHAT, WEEK_CURSOR)
         segs = [(build, dark), (bot_part, light),
-                (extras["grok-chat"], WEEK_CHAT), (extras["cursor"], WEEK_CURSOR), (other_part, WEEK_OTHER)]
+                (extras["grok-chat"], chat_col), (extras["cursor"], cur_col), (other_part, WEEK_OTHER)]
         for val, col in segs:
             if val > 0:
                 ax.bar(i, val, width=width, bottom=y, color=col,
@@ -3233,10 +3241,10 @@ def chart_week_budget(model: dict):
     ax.set_xlim(-0.6, n - 0.4)
     ax.grid(True, axis="y", alpha=0.35)
     handles = [
-        Patch(facecolor=WEEK_BUILD, edgecolor=BG, label="Grok Build (dark)"),
-        Patch(facecolor=WEEK_BOT, edgecolor=BG, label="Grok Bot (light)"),
+        Patch(facecolor=WEEK_BUILD, edgecolor=BG, label="Grok Build"),
+        Patch(facecolor=WEEK_BOT, edgecolor=BG, label="Grok Bot"),
     ]
-    # Chat / Cursor / Other legend entries only when this week has them.
+    # Chat / Cursor legend entries always; Other only when this week has it.
     seen = {"grok-chat": False, "cursor": False, "other": False}
     for i in range(n):
         split = model["day_split"][i] if i < len(model["day_split"]) else {}
@@ -3246,17 +3254,27 @@ def chart_week_budget(model: dict):
                 if p in ("grok-build", "grok-bot"):
                     continue
                 seen[k] = True
-    for k, col in (("grok-chat", WEEK_CHAT), ("cursor", WEEK_CURSOR), ("other", WEEK_OTHER)):
-        if seen[k]:
-            handles.append(Patch(facecolor=col, edgecolor=BG, label=STACK_LABELS[k]))
+    for k, col, lab in (("grok-chat", WEEK_CHAT, "Grok Chat"),
+                        ("cursor", WEEK_CURSOR, "Cursor"),
+                        ("other", WEEK_OTHER, "Other")):
+        if seen[k] or k in STACK_ALWAYS_LEGEND:
+            handles.append(Patch(facecolor=col, edgecolor=BG, label=lab))
     handles += [
-        Patch(facecolor=WEEK_OVER_BUILD, edgecolor=BG, label="Over target (red)"),
+        Patch(facecolor=WEEK_OVER_BUILD, edgecolor=BG, label="Build over target"),
+        Patch(facecolor=WEEK_OVER_BOT, edgecolor=BG, label="Bot over target"),
+        Patch(facecolor=WEEK_OVER_CHAT, edgecolor=BG, label="Chat over target"),
+        Patch(facecolor=WEEK_OVER_CURSOR, edgecolor=BG, label="Cursor over target"),
         Line2D([0], [0], color=WEEK_IDEAL, linestyle="--", linewidth=1.4, label=f"Ideal  {ideal:.1f}%"),
     ]
     if model["days_left"]:
         handles.append(Line2D([0], [0], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5,
                               label=f"Adjusted  {model['adjusted']:.1f}%"))
-    ax.legend(handles=handles, loc="upper right", fontsize=8, framealpha=0.9)
+    if len(handles) > 6:
+        # Two-column legend: add headroom so it sits above the bars and lines.
+        lo, hi = ax.get_ylim()
+        ax.set_ylim(lo, hi * 1.4)
+    ax.legend(handles=handles, loc="upper right", fontsize=8, framealpha=0.9,
+              ncol=2 if len(handles) > 6 else 1)
     fig.tight_layout()
     return fig
 
@@ -3268,7 +3286,10 @@ STACK_ORDER = ("grok-build", "grok-bot", "grok-chat", "cursor", "other")
 STACK_LABELS = {"grok-build": "Grok Build", "grok-bot": "Grok Bot", "grok-chat": "Grok Chat",
                 "cursor": "Cursor", "other": "Other"}
 STACK_COLORS = {"grok-build": WEEK_CARD_TEAL, "grok-bot": WEEK_CARD_ORANGE, "grok-chat": WEEK_CHAT,
-                "cursor": WEEK_CURSOR, "other": WEEK_OTHER}
+                "cursor": STACK_CURSOR, "other": WEEK_OTHER}
+# Grok Chat and Cursor always get a legend entry on every bar chart (even at zero
+# in the window), so they are never mistaken for "Other". Other stays data-only.
+STACK_ALWAYS_LEGEND = ("grok-chat", "cursor")
 STACK_CSV = {"grok-build": "build", "grok-bot": "bot", "grok-chat": "chat", "cursor": "cursor", "other": "other"}
 
 
@@ -3721,10 +3742,14 @@ def chart_tokens_per_day(model: dict):
         ax.bar(x, vals, bottom=bottom, width=width, label=STACK_LABELS[key],
                color=STACK_COLORS[key], zorder=3)
         bottom = [b + v for b, v in zip(bottom, vals)]
+    from matplotlib.patches import Patch
+    handles = [Patch(facecolor=STACK_COLORS[k], edgecolor=BG, label=STACK_LABELS[k])
+               for k in STACK_ORDER
+               if k in STACK_ALWAYS_LEGEND or any(float(r.get(k) or 0) > 0 for r in rows)]
     ax.margins(y=0.08)
     ax.set_ylabel("Tokens (millions)")
     ax.set_title(model.get("title") or "Tokens per day")
-    ax.legend(loc="upper left", fontsize=8, ncol=5)
+    ax.legend(handles=handles, loc="upper left", fontsize=8, ncol=len(handles) or 1)
     ax.grid(True, axis="y", alpha=0.35)
     # First and last labels, plus about six in between.
     step = max(1, (len(rows) - 1) // 7)
@@ -3769,9 +3794,10 @@ def chart_dollars_per_day(model: dict):
             ax.bar(i, od, bottom=bottom, width=width, color=ONDEMAND_BAR,
                    edgecolor=BG, linewidth=0.3, zorder=4)
     from matplotlib.patches import Patch
-    # Legend: only segments that have data in this window.
+    # Legend: Chat and Cursor always; other segments only when they have data in this window.
     handles = [Patch(facecolor=STACK_COLORS[k], edgecolor=BG, label=STACK_LABELS[k])
-               for k in STACK_ORDER if any(float(r.get(k) or 0) > 0 for r in rows)]
+               for k in STACK_ORDER
+               if k in STACK_ALWAYS_LEGEND or any(float(r.get(k) or 0) > 0 for r in rows)]
     if has_od:
         handles.append(Patch(facecolor=ONDEMAND_BAR, edgecolor=BG, label="On-demand"))
     if has_est:
@@ -3974,7 +4000,7 @@ def build_html(ctx: dict) -> str:
         est = (f"<p class=note>Daily bars are estimated from each day's share of this week's "
                f"{e(model.get('weight_name') or 'tokens')}, scaled to the live weekly percent "
                "(billing events were not available). Hatched bars are estimated. A whole bar is green if that day's total is at or under its own adjusted target, "
-               "or red if it went over (dark = Grok Build, light = Grok Bot). Each day's target is (100 minus the week percent already used at the start of that day) "
+               "or red if it went over (each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used at the start of that day) "
                "divided by the days left including that day. A short tick on the bar marks that target. "
                f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
                "Days run from the live reset time to the same time the next day. "
@@ -3983,7 +4009,7 @@ def build_html(ctx: dict) -> str:
         est = (f"<p class=note>Daily bars are exact: each bar is one 24h day from the live reset time to the next, "
                f"from grok.com billing events bucketed by timestamp. The live weekly percent is split by this week's "
                f"{e(model.get('weight_name') or 'event weight')}. Solid bars = exact. A whole bar is green if that day's total is at or under its own adjusted target, "
-               "or red if it went over (dark = Grok Build, light = Grok Bot). Each day's target is (100 minus the week percent already used at the start of that day) "
+               "or red if it went over (each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used at the start of that day) "
                "divided by the days left including that day. A short tick on the bar marks that target. "
                f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
                "The cumulative % under each day is the week total at the end of that day.</p>")
@@ -6479,7 +6505,7 @@ class UsageApp:
                     f"Daily bars are estimated from each day's share of this week's {model.get('weight_name') or 'tokens'}, "
                     f"scaled to the live weekly percent (billing events were not available). Hatched = estimated. "
                     "A whole bar is green if that day's total is at or under its own adjusted target, or red if it went over "
-                    "(dark = Grok Build, light = Grok Bot). Each day's target is (100 minus the week percent already used "
+                    "(each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used "
                     "at the start of that day) divided by the days left including that day. A short tick on the bar marks that target. "
                     f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
                     "The number under each day is the week total at the end of that day. "
@@ -6493,7 +6519,7 @@ class UsageApp:
                     "(from grok.com billing events, bucketed by each event's timestamp). "
                     f"The live weekly percent is split by this week's {model.get('weight_name') or 'event weight'}. "
                     "Solid bars = exact. A whole bar is green if that day's total is at or under its own adjusted target, or red if it went over "
-                    "(dark = Grok Build, light = Grok Bot). Each day's target is (100 minus the week percent already used "
+                    "(each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used "
                     "at the start of that day) divided by the days left including that day. A short tick on the bar marks that target. "
                     f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
                     "The number under each day is the week total at the end of that day."
