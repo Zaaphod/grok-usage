@@ -15,6 +15,22 @@ A desktop dashboard and a portable background collector for your xAI / grok.com 
 - Optional notify hook after the first load or a crash (a command you set in config; nothing is called if it is unset).
 - Export-CSV fallback if the live session is missing.
 
+## Paste this to your Grok Bot to download and set up
+
+Not a programmer? Copy the box below and paste it to your Grok Bot. The bot will set everything up on your computer. The only thing you will do is paste a sign-in value into the Grok Usage window, when the bot walks you through it.
+
+```
+Please set up Grok Usage for me from https://github.com/Zaaphod/grok-usage
+
+Follow BOT_SETUP.md in that repository. Do all of the setup yourself. Don't ask me to open a terminal, run commands, edit files, or install things by hand.
+
+The only thing I should do is paste my grok.com cookie into the Grok Usage app, and only after you walk me through finding it with the simple step-by-step wording in BOT_SETUP. Never ask me to paste the cookie or any key into this chat. Don't print, log, or save secrets in a place I might share.
+
+When you're done, tell me in plain language that it's ready and how I can open it again later. If I ever want it removed, follow the undo steps in BOT_SETUP and do that yourself too.
+```
+
+If the repository is still private, share access with the account that will download it, or wait until it is public.
+
 ## Requirements
 
 **Viewer (`grok_usage.py`):** Python 3.10+, `requests`, `matplotlib`, and `tkinter`. Pillow is optional (nicer window icon).
@@ -123,22 +139,6 @@ See `config.example.json` and `collector.env.example`. Useful environment variab
 - `GROK_USAGE_STATE_DIR` / `GROK_USAGE_SETTINGS_DIR` / `GROK_USAGE_TZ`
 
 The per-user **state** directory (usage.sqlite, logs, cookie) is `%LOCALAPPDATA%\GrokUsage` on Windows and `~/.local/share/grok-usage` on macOS/Linux. UI **settings** (window size, not secrets) are `%APPDATA%\Grok Usage\settings.json` or `~/.config/grok-usage/settings.json`.
-
-## Paste this to your Grok Bot to download and set up
-
-Not a programmer? Copy the box below and paste it to your Grok Bot. The bot will set everything up on your computer. The only thing you will do is paste a sign-in value into the Grok Usage window, when the bot walks you through it.
-
-```
-Please set up Grok Usage for me from https://github.com/Zaaphod/grok-usage
-
-Follow BOT_SETUP.md in that repository. Do all of the setup yourself. Don't ask me to open a terminal, run commands, edit files, or install things by hand.
-
-The only thing I should do is paste my grok.com cookie into the Grok Usage app, and only after you walk me through finding it with the simple step-by-step wording in BOT_SETUP. Never ask me to paste the cookie or any key into this chat. Don't print, log, or save secrets in a place I might share.
-
-When you're done, tell me in plain language that it's ready and how I can open it again later. If I ever want it removed, follow the undo steps in BOT_SETUP and do that yourself too.
-```
-
-If the repository is still private, share access with the account that will download it, or wait until it is public.
 
 ## License
 
