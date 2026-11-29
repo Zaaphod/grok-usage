@@ -2,9 +2,7 @@
 
 A desktop dashboard and a portable background collector for your xAI / grok.com usage: weekly budget, tokens and dollars by product (Build, Bot, Chat, API, Cursor), cached-input share, and daily charts. It only reads data; it never spends Grok usage and never changes anything on xAI or grok.com.
 
-![Current usage, weekly budget, cached input, and this week's budget](docs/screenshot-top.png)
-
-![This week's models, tokens per day, cached input, and dollars per day](docs/screenshot-charts.png)
+![Grok Usage dashboard](docs/screenshot.png)
 
 ## Features
 
