@@ -35,7 +35,6 @@ A Management API key is optional. Do not ask for one during first setup. The coo
 - If you write a config or env file, put it only on their machine, keep it private, and never put the cookie or a key in chat or in a shared folder.
 - If something fails, fix it yourself or explain the problem in plain language. Do not hand them a command to try.
 - If a step shows an installer or password prompt on their screen, ask them only to click Approve or to enter the password in that prompt — never to type a command.
-- If the GitHub repository is still private, an unauthenticated zip download will fail (often a 404). Do not ask them to clone it by hand. Pause and tell them you cannot download it yet, or use an authenticated GitHub download if you already have access.
 
 ---
 
@@ -89,7 +88,6 @@ Use the `arm64` installer on ARM PCs. `Include_tcltk=1` is required. Then refres
 $zip = "$env:TEMP\grok-usage-main.zip"
 $dest = "$env:LOCALAPPDATA\Programs\GrokUsage"
 Invoke-WebRequest -Uri "https://github.com/Zaaphod/grok-usage/archive/refs/heads/main.zip" -OutFile $zip
-# If this 404s, the repo is still private; stop and say so. Do not ask them to clone it.
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Expand-Archive -Path $zip -DestinationPath "$env:TEMP\grok-usage-extract" -Force
 # Unwrap grok-usage-main so grok_usage.py is directly in $dest
@@ -142,7 +140,6 @@ If Homebrew is not available, use the official python.org macOS installer, which
 DEST="$HOME/Applications/Grok Usage"
 ZIP="/tmp/grok-usage-main.zip"
 curl -L "https://github.com/Zaaphod/grok-usage/archive/refs/heads/main.zip" -o "$ZIP"
-# If this 404s, the repo is still private; stop and say so.
 mkdir -p "$DEST"
 unzip -o "$ZIP" -d /tmp/grok-usage-extract
 # Unwrap grok-usage-main so grok_usage.py is directly in $DEST
@@ -193,7 +190,6 @@ If `sudo` shows a password prompt, ask them only to enter the password in that p
 DEST="$HOME/.local/opt/grok-usage"
 ZIP="/tmp/grok-usage-main.zip"
 curl -L "https://github.com/Zaaphod/grok-usage/archive/refs/heads/main.zip" -o "$ZIP"
-# If this 404s, the repo is still private; stop and say so.
 mkdir -p "$DEST"
 unzip -o "$ZIP" -d /tmp/grok-usage-extract
 rsync -a "/tmp/grok-usage-extract/grok-usage-main/" "$DEST/"
