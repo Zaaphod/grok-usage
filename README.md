@@ -126,13 +126,19 @@ The per-user **state** directory (usage.sqlite, logs, cookie) is `%LOCALAPPDATA%
 
 ## Paste this to your Grok Bot to download and set up
 
-```
-Please download and set up Grok Usage for me from https://github.com/Zaaphod/grok-usage
+Not a programmer? Copy the box below and paste it to your Grok Bot. The bot will set everything up on your computer. The only thing you will do is paste a sign-in value into the Grok Usage window, when the bot walks you through it.
 
-Follow BOT_SETUP.md in that repository step by step. Use a private local config / env file for secrets. Do not ask me to paste a grok.com cookie or an xAI Management key into this chat; have me enter those only in a local prompt, a local form, or a file I edit on my machine with tight permissions. Do not print, log, or commit secrets, cookies, keys, or my team id. After it is running, tell me how to verify a collector run and how to undo the setup.
+```
+Please set up Grok Usage for me from https://github.com/Zaaphod/grok-usage
+
+Follow BOT_SETUP.md in that repository. Do all of the setup yourself. Don't ask me to open a terminal, run commands, edit files, or install things by hand.
+
+The only thing I should do is paste my grok.com cookie into the Grok Usage app, and only after you walk me through finding it with the simple step-by-step wording in BOT_SETUP. Never ask me to paste the cookie or any key into this chat. Don't print, log, or save secrets in a place I might share.
+
+When you're done, tell me in plain language that it's ready and how I can open it again later. If I ever want it removed, follow the undo steps in BOT_SETUP and do that yourself too.
 ```
 
-If the repository is still private, share access with the account that will clone it, or wait until it is public.
+If the repository is still private, share access with the account that will download it, or wait until it is public.
 
 ## License
 
