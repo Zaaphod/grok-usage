@@ -366,6 +366,23 @@ BANNER_BG = "#5a1d1d"
 BANNER_FG = "#ffd6d6"
 ACCENT = "#4ea1ff"
 GRID = "#3c4048"
+# Collector panel: one font for the label, status text, badge and its buttons.
+COLL_FONT = ("Segoe UI", 10)
+COLL_FONT_BOLD = ("Segoe UI", 10, "bold")
+COLL_GREEN = "#3fb950"   # running, recent success
+COLL_AMBER = "#f0b429"   # starting / stopping (command in flight)
+COLL_WARN = "#ff8c42"    # running, but last run failed or no success lately
+COLL_RED = "#f85149"     # stopped (scheduled off)
+COLL_GREY = "#8b949e"    # unknown (store not reachable / no cron state)
+COLL_START_BG = "#2b7a3d"  # Start highlighted when the collector is stopped
+COLL_STALE_S = 15 * 60   # no success in this long while scheduled = stale
+COLL_START_GRACE_S = 7 * 60  # after Start, wait this long before calling it stale
+# Daily target (even pace through the weekly allowance).
+TARGET_BLUE = "#8fd3ff"  # light blue: today's goal text and the marker on the weekly bar
+TARGET_OK = "#3fb950"    # current usage at or under today's goal
+TARGET_AMBER = "#f0b429"  # over by up to TARGET_RED_OVER points
+TARGET_RED = "#f85149"   # over by more than that
+TARGET_RED_OVER = 5.0
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -5477,6 +5494,99 @@ def notify_collector_alert(alert: dict) -> None:
     ack_collector_alert(alert)
 
 
+def daily_end_target(wstart: datetime, wend: datetime, now: datetime | None = None) -> dict | None:
+    """Even-pace end-of-today goal for the weekly included allowance.
+
+    Formula:
+        goal_end = min(next ET midnight after now, wend)
+        target%  = 100 * clamp((goal_end - wstart) / (wend - wstart), 0, 1)
+
+    wstart / wend are the reset-to-reset week from weekly_window() (live
+    resetsAt from grok.com, or the last known reset rolled forward 7 days).
+    wend - wstart is the 7-day week, so this is "days elapsed by tonight's
+    midnight / 7 x 100%". The reset is mid-day (e.g. 8:39 PM ET), so:
+      - on the day the week started, only the hours after the reset count
+        (e.g. 3h21m / 7 days = 2.0% by midnight);
+      - on the day the week ends, the goal is capped at the reset time and is
+        100% ("by the reset" instead of "by midnight").
+    Times are aware datetimes; ET midnight comes from ZoneInfo, so DST is right.
+    """
+    if not wstart or not wend:
+        return None
+    now = (now or datetime.now(timezone.utc)).astimezone(TZ)
+    span = (wend - wstart).total_seconds()
+    if span <= 0:
+        return None
+    tomorrow = now.date() + timedelta(days=1)
+    midnight = datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=TZ)
+    ends_at_reset = wend <= midnight
+    goal_end = wend if ends_at_reset else midnight
+    frac = (goal_end - wstart).total_seconds() / span
+    pct = 100.0 * min(max(frac, 0.0), 1.0)
+    when = (f"by the reset at {goal_end.astimezone(TZ).strftime('%I:%M %p').lstrip('0')} ET"
+            if ends_at_reset else "by midnight ET")
+    return {
+        "pct": pct,
+        "goal_end": goal_end,
+        "ends_at_reset": ends_at_reset,
+        "label": f"End today at \u2264 {pct:.1f}%",
+        "short": f"Today's goal {pct:.1f}%",
+        "when": when,
+    }
+
+
+def target_usage_color(now_pct: float, target_pct: float) -> str:
+    over = float(now_pct) - float(target_pct)
+    if over <= 0.0005:
+        return TARGET_OK
+    if over <= TARGET_RED_OVER:
+        return TARGET_AMBER
+    return TARGET_RED
+
+
+def collector_state(status: dict | None, cron_enabled: bool | None, busy: str | None = None,
+                    store_ok: bool = True, now_epoch: float | None = None,
+                    started_epoch: float | None = None) -> dict:
+    """Badge for the Collector panel: {key, text, color}.
+
+    key is one of starting, stopping, running, warn, stopped, unknown.
+    running = scheduled on and a success within COLL_STALE_S (or just started).
+    warn    = scheduled on but the last run failed, or no success lately.
+    """
+    status = status or {}
+    if busy == "start":
+        return {"key": "starting", "text": "\u25cf Starting\u2026", "color": COLL_AMBER}
+    if busy == "stop":
+        return {"key": "stopping", "text": "\u25cf Stopping\u2026", "color": COLL_AMBER}
+    if not store_ok:
+        return {"key": "unknown", "text": "\u25cf Unknown", "color": COLL_GREY}
+    if cron_enabled is False:
+        return {"key": "stopped", "text": "\u25cf Stopped", "color": COLL_RED}
+    if cron_enabled is None:
+        return {"key": "unknown", "text": "\u25cf Unknown", "color": COLL_GREY}
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    try:
+        last_ok = float(status.get("last_success_epoch") or 0)
+    except (TypeError, ValueError):
+        last_ok = 0.0
+    failed = (status.get("ok") is False) or bool(status.get("consecutive_failures")) \
+        or status.get("last_error_kind") == "expired"
+    if failed and not status.get("running"):
+        return {"key": "warn", "text": "\u25cf Running, but last run failed", "color": COLL_WARN}
+    if status.get("running"):
+        return {"key": "running", "text": "\u25cf Running (collecting now)", "color": COLL_GREEN}
+    age = now_epoch - last_ok if last_ok else None
+    if age is None or age > COLL_STALE_S:
+        if started_epoch and now_epoch - started_epoch < COLL_START_GRACE_S:
+            return {"key": "running", "text": "\u25cf Running (waiting for first run)", "color": COLL_GREEN}
+        mins = int(age // 60) if age is not None else None
+        stale = f"no success in {mins} min" if mins is not None else "no success yet"
+        return {"key": "warn", "text": f"\u25cf Running, but stale ({stale})", "color": COLL_WARN}
+    if status.get("last_error"):
+        return {"key": "warn", "text": "\u25cf Running, last run had an error", "color": COLL_WARN}
+    return {"key": "running", "text": "\u25cf Running", "color": COLL_GREEN}
+
+
 def format_status_line(status: dict, cron_enabled: bool | None = None) -> str:
     """One-line collector status for the panel. Times already stored as *local ET* when possible."""
     parts = []
@@ -5655,6 +5765,9 @@ class UsageApp:
         self._hide_after_id = None
         self._collector_after_id = None
         self._cron_enabled = None
+        self._collector_busy = None  # None | "start" | "stop" | "run" | "cookie"
+        self._collector_started_epoch = None
+        self._daily_target = None
         self._refresh_count = 0
         def _tk_exc(exc, val, tb):
             crash_log(f"Tk callback {getattr(exc, '__name__', exc)}", val)
@@ -5677,6 +5790,18 @@ class UsageApp:
         style.configure("Big.TLabel", background=BG, foreground=FG, font=("Segoe UI", 28, "bold"))
         style.configure("TButton", background=BG_PANEL, foreground=FG, padding=(14, 5))
         style.map("TButton", background=[("active", "#343a46"), ("disabled", "#2a2d35")])
+        # Collector buttons share COLL_FONT with the status text. Disabled = dim text.
+        style.configure("Coll.TButton", font=COLL_FONT)
+        style.map("Coll.TButton", background=[("active", "#343a46"), ("disabled", "#22252b")],
+                  foreground=[("disabled", "#5f6570")])
+        style.configure("CollStart.TButton", font=COLL_FONT_BOLD, background=COLL_START_BG,
+                        foreground="#ffffff", bordercolor=COLL_GREEN)
+        style.map("CollStart.TButton", background=[("active", "#34914a"), ("disabled", "#22252b")],
+                  foreground=[("disabled", "#5f6570")])
+        style.configure("CollStop.TButton", font=COLL_FONT_BOLD, bordercolor=COLL_RED)
+        style.map("CollStop.TButton", background=[("active", "#4a2b2b"), ("disabled", "#22252b")],
+                  foreground=[("disabled", "#5f6570")])
+        style.configure("Coll.TLabel", background=BG, foreground=FG_DIM, font=COLL_FONT)
         style.configure("Treeview", background=BG_PANEL, foreground=FG, fieldbackground=BG_PANEL, rowheight=24)
         style.configure("Treeview.Heading", background="#2f3440", foreground=FG, relief="flat")
         style.map("Treeview", background=[("selected", "#3d5a80")], foreground=[("selected", FG)])
@@ -5708,21 +5833,28 @@ class UsageApp:
 
         collector = ttk.Frame(self.body)
         collector.pack(fill="x", pady=(6, 0), **pad)
-        ttk.Label(collector, text="Collector", style="Dim.TLabel").pack(side="left")
-        self.collector_status = ttk.Label(collector, style="Dim.TLabel", text="Collector: (checking…)")
+        ttk.Label(collector, text="Collector", style="Coll.TLabel").pack(side="left")
+        self.collector_badge = tk.Label(collector, text="\u25cf Checking\u2026", bg=BG, fg=COLL_GREY,
+                                        font=COLL_FONT_BOLD)
+        self.collector_badge.pack(side="left", padx=(10, 0))
+        self.collector_status = ttk.Label(collector, style="Coll.TLabel", text="(checking…)")
         self.collector_status.pack(side="left", padx=(10, 8))
-        self.collector_update_btn = ttk.Button(collector, text="Update cookie", command=self.on_update_nas_cookie)
+        self.collector_update_btn = ttk.Button(collector, text="Update cookie", style="Coll.TButton",
+                                               command=self.on_update_nas_cookie)
         self.collector_update_btn.pack(side="right", padx=(8, 0))
-        self.collector_run_btn = ttk.Button(collector, text="Run now", command=self.on_collector_run_now)
+        self.collector_run_btn = ttk.Button(collector, text="Run now", style="Coll.TButton",
+                                            command=self.on_collector_run_now)
         self.collector_run_btn.pack(side="right", padx=(8, 0))
-        self.collector_stop_btn = ttk.Button(collector, text="Stop", command=self.on_collector_stop)
+        self.collector_stop_btn = ttk.Button(collector, text="Stop", style="Coll.TButton",
+                                             command=self.on_collector_stop)
         self.collector_stop_btn.pack(side="right", padx=(8, 0))
-        self.collector_start_btn = ttk.Button(collector, text="Start", command=self.on_collector_start)
+        self.collector_start_btn = ttk.Button(collector, text="Start", style="Coll.TButton",
+                                              command=self.on_collector_start)
         self.collector_start_btn.pack(side="right")
 
         status_row = ttk.Frame(self.body)
         status_row.pack(fill="x", **pad)
-        self.status = ttk.Label(status_row, style="Dim.TLabel", text="")
+        self.status = ttk.Label(status_row, style="Coll.TLabel", text="")
         self.status.pack(side="left")
         self.progress = ttk.Progressbar(status_row, mode="determinate", maximum=4, length=240)
         self.progress.pack(side="left", padx=(12, 0))
@@ -5771,6 +5903,17 @@ class UsageApp:
         ttk.Label(self.body, text="This week's budget", style="Title.TLabel").pack(anchor="w", pady=(12, 2), **pad)
         self.week_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100)
         self.week_note.pack(fill="x", **pad)
+        # Big daily goal directly above the chart: "End today at <= X%" and "Now: Y%".
+        self.target_row = ttk.Frame(self.body)
+        self.target_row.pack(fill="x", pady=(10, 0), **pad)
+        self.target_label = tk.Label(self.target_row, text="", bg=BG, fg=TARGET_BLUE,
+                                     font=("Segoe UI", 24, "bold"))
+        self.target_label.pack(side="left")
+        self.target_now = tk.Label(self.target_row, text="", bg=BG, fg=FG, font=("Segoe UI", 24, "bold"))
+        self.target_now.pack(side="left", padx=(28, 0))
+        self.target_sub = tk.Label(self.target_row, text="", bg=BG, fg=FG_DIM, font=COLL_FONT,
+                                   justify="left", anchor="w")
+        self.target_sub.pack(side="left", padx=(20, 0), pady=(10, 0))
         self.week_host = ttk.Frame(self.body)
         self.week_host.pack(fill="x", pady=4, **pad)
 
@@ -5893,6 +6036,64 @@ class UsageApp:
         lbl.pack(fill="both", expand=True, pady=4)
         self._canvases.append({"canvas": None, "fig": None, "widget": lbl, "photo": photo})
 
+    def _current_week_pct(self) -> float | None:
+        ctx = self.ctx or {}
+        live = ctx.get("live") or {}
+        if live.get("pct") is not None:
+            return float(live["pct"])
+        wk = (ctx.get("week") or {}).get("week_pct")
+        return float(wk) if wk is not None else None
+
+    def _show_daily_target(self) -> None:
+        """Fill the big goal line above the chart from self._daily_target (UI thread)."""
+        tgt = self._daily_target
+        now_pct = self._current_week_pct()
+        try:
+            if not tgt:
+                self.target_label.configure(text="")
+                self.target_now.configure(text="")
+                self.target_sub.configure(text="")
+                return
+            self.target_label.configure(text=tgt["label"])
+            if now_pct is None:
+                self.target_now.configure(text="Now: \u2014", fg=FG_DIM)
+                sub = f"even pace through this week's included allowance, {tgt['when']}"
+            else:
+                diff = now_pct - tgt["pct"]
+                self.target_now.configure(text=f"Now: {now_pct:.1f}%", fg=target_usage_color(now_pct, tgt["pct"]))
+                if diff > 0.0005:
+                    room = f"{diff:.1f} points over today's goal"
+                else:
+                    room = f"{-diff:.1f} points of room left today"
+                sub = f"{room}\neven pace through this week's included allowance, {tgt['when']}"
+            self.target_sub.configure(text=sub)
+        except Exception:
+            pass
+
+    def _tick_daily_target(self) -> None:
+        """Once a minute: recompute today's goal (it changes at ET midnight); repaint only if it moved."""
+        ctx = self.ctx or {}
+        if not ctx.get("wstart"):
+            return
+        tgt = daily_end_target(ctx.get("wstart"), ctx.get("wend"))
+        old = self._daily_target
+        if tgt and old and abs(tgt["pct"] - old["pct"]) < 0.05 and tgt["when"] == old["when"]:
+            return
+        self._daily_target = tgt
+        info = self._week_card_info
+        if info is not None:
+            if tgt:
+                info["target_pct"] = tgt["pct"]
+                info["target_label"] = tgt["short"]
+            else:
+                info.pop("target_pct", None)
+                info.pop("target_label", None)
+            try:
+                self._paint_week_card(info, max(self.week_card.winfo_width(), 400))
+            except Exception:
+                pass
+        self._show_daily_target()
+
     def _on_week_card_resize(self, event) -> None:
         if event.widget is not self.week_card:
             return
@@ -5905,7 +6106,8 @@ class UsageApp:
         c = self.week_card
         width = max(int(width), 400)
         pad_x, pad_y = 20, 16
-        height = 168
+        has_goal = info.get("target_pct") is not None
+        height = 188 if has_goal else 168
         c.configure(height=height, bg=BG)
         c.delete("all")
         r = 14
@@ -5944,6 +6146,23 @@ class UsageApp:
         if bot_w > 0:
             c.create_rectangle(bx, bar_y, bx + bot_w, bar_y + bar_h, fill=WEEK_CARD_ORANGE, outline=WEEK_CARD_ORANGE)
         foot_y = 124
+        if has_goal:
+            # Light blue marker at today's even-pace goal, label just under the bar.
+            tp = min(max(float(info["target_pct"]), 0.0), 100.0)
+            mx = bar_x1 + bar_w * tp / 100.0
+            c.create_line(mx, bar_y - 9, mx, bar_y + bar_h + 5, fill=TARGET_BLUE, width=3)
+            tid = c.create_text(mx, bar_y + bar_h + 7, anchor="n", text=info.get("target_label") or f"Today's goal {tp:.1f}%",
+                                fill=TARGET_BLUE, font=("Segoe UI", 10, "bold"))
+            try:
+                bb = c.bbox(tid)
+                if bb:
+                    if bb[0] < bar_x1:
+                        c.move(tid, bar_x1 - bb[0], 0)
+                    elif bb[2] > bar_x2:
+                        c.move(tid, bar_x2 - bb[2], 0)
+            except Exception:
+                pass
+            foot_y = 144
         # legend
         lx = pad_x
         for color, label in ((WEEK_CARD_TEAL, info.get("build_label") or "Grok Build"),
@@ -6011,7 +6230,12 @@ class UsageApp:
 
         self._clear(self.tiles)
         card_info = week_included_card(live, model)
+        self._daily_target = daily_end_target(ctx.get("wstart"), ctx.get("wend"))
+        if card_info and self._daily_target:
+            card_info["target_pct"] = self._daily_target["pct"]
+            card_info["target_label"] = self._daily_target["short"]
         self._week_card_info = card_info
+        self._show_daily_target()
         if card_info:
             self.week_card.update_idletasks()
             self._paint_week_card(card_info, max(self.week_card.winfo_width(), 400))
@@ -6242,6 +6466,10 @@ class UsageApp:
     def _tick_age_label(self) -> None:
         self._age_after_id = None
         self._update_age_label()
+        try:
+            self._tick_daily_target()
+        except Exception:
+            pass
         try:
             if self.root.winfo_exists():
                 self._age_after_id = self.root.after(60_000, self._tick_age_label)
@@ -6505,33 +6733,65 @@ class UsageApp:
             elif self._refresh_count == 1 and getattr(self.args, "screenshot", None):
                 self.root.after(700, lambda: self._do_screenshot(self.args.screenshot))
 
-    def _set_collector_busy(self, busy: bool) -> None:
-        state = "disabled" if busy else "normal"
-        for attr in ("collector_start_btn", "collector_stop_btn", "collector_run_btn", "collector_update_btn"):
-            btn = getattr(self, attr, None)
-            if btn is None:
-                continue
-            try:
-                btn.configure(state=state)
-            except Exception:
-                pass
+    def _set_collector_busy(self, busy: bool, kind: str | None = None) -> None:
+        """Busy: disable all collector buttons (badge shows Starting/Stopping). Idle: back to state-based buttons."""
+        self._collector_busy = (kind or "run") if busy else None
+        if busy:
+            for attr in ("collector_start_btn", "collector_stop_btn", "collector_run_btn", "collector_update_btn"):
+                btn = getattr(self, attr, None)
+                if btn is None:
+                    continue
+                try:
+                    btn.configure(state="disabled")
+                except Exception:
+                    pass
+        self._refresh_collector_panel()
+
+    def _apply_collector_buttons(self, key: str) -> None:
+        """Running: Start dim/disabled, Stop active. Stopped: Start highlighted, Stop disabled. Run now stays on."""
+        if self._collector_busy:
+            return
+        start, stop = self.collector_start_btn, self.collector_stop_btn
+        try:
+            if key in ("running", "warn"):
+                start.configure(state="disabled", style="Coll.TButton")
+                stop.configure(state="normal", style="CollStop.TButton")
+            elif key == "stopped":
+                start.configure(state="normal", style="CollStart.TButton")
+                stop.configure(state="disabled", style="Coll.TButton")
+            else:
+                start.configure(state="normal", style="Coll.TButton")
+                stop.configure(state="normal", style="Coll.TButton")
+            self.collector_run_btn.configure(state="normal")
+            self.collector_update_btn.configure(state="normal")
+        except Exception:
+            pass
 
     def _refresh_collector_panel(self) -> None:
         status = load_collector_status()
-        enabled = self._cron_enabled
-        if enabled is None:
-            state = load_json_file(NAS_CRON_STATE)
-            if "enabled" in state:
-                enabled = bool(state.get("enabled"))
-                self._cron_enabled = enabled
-        if not status and not NAS_STATUS.exists():
-            text = "Collector: snapshot directory is not reachable (check snapshot_dir in your config)"
+        # Re-read the cron state each time (Start/Stop rewrite collector-cron.json);
+        # fall back to the last state this window set if the file can't be read.
+        enabled = None
+        state = load_json_file(NAS_CRON_STATE)
+        if "enabled" in state:
+            enabled = bool(state.get("enabled"))
+            self._cron_enabled = enabled
         else:
-            text = "Collector: " + format_status_line(status, enabled)
+            enabled = self._cron_enabled
+        store_ok = bool(status) or NAS_STATUS.exists()
+        if not store_ok:
+            text = "snapshot directory is not reachable (check snapshot_dir in your config)"
+        else:
+            text = format_status_line(status, enabled)
+        busy = self._collector_busy if self._collector_busy in ("start", "stop") else None
+        badge = collector_state(status, enabled, busy=busy, store_ok=store_ok,
+                                started_epoch=self._collector_started_epoch)
         try:
             self.collector_status.configure(text=text)
+            self.collector_badge.configure(text=badge["text"], fg=badge["color"])
         except Exception:
             pass
+        self._apply_collector_buttons(badge["key"])
 
     def _ensure_collector_clock(self) -> None:
         if self._collector_after_id is not None:
@@ -6556,17 +6816,16 @@ class UsageApp:
         self._refresh_collector_panel()
 
     def on_collector_start(self) -> None:
-        self._run_collector_action(lambda: collector_set_enabled(True), "Starting collector…")
+        self._run_collector_action(lambda: collector_set_enabled(True), "Starting collector…", kind="start")
 
     def on_collector_stop(self) -> None:
-        self._run_collector_action(lambda: collector_set_enabled(False), "Stopping collector…")
+        self._run_collector_action(lambda: collector_set_enabled(False), "Stopping collector…", kind="stop")
 
     def on_collector_run_now(self) -> None:
         def work():
             ok, msg = collector_run_now()
             def done():
                 self._set_collector_busy(False)
-                self._refresh_collector_panel()
                 if ok:
                     self.status.configure(text="Collector run finished; reloading snapshot…")
                     self._start_fetch(write_files=False, notify=False, from_store=True)
@@ -6577,23 +6836,27 @@ class UsageApp:
         if self._fetching:
             self.status.configure(text="Wait for the current load to finish, then try Run now.")
             return
-        self._set_collector_busy(True)
+        self._set_collector_busy(True, "run")
         self.status.configure(text="Running collector…")
         threading.Thread(target=work, daemon=True, name="grok-usage-collector-run").start()
 
-    def _run_collector_action(self, fn, busy_text: str) -> None:
+    def _run_collector_action(self, fn, busy_text: str, kind: str | None = None) -> None:
         def work():
-            ok, msg = fn()
+            try:
+                ok, msg = fn()
+            except Exception as ex:
+                ok, msg = False, f"collector command failed ({type(ex).__name__})"
             def done():
-                self._set_collector_busy(False)
                 if ok and "started" in msg:
                     self._cron_enabled = True
+                    self._collector_started_epoch = time.time()
                 elif ok and "stopped" in msg:
                     self._cron_enabled = False
+                    self._collector_started_epoch = None
                 self.status.configure(text=msg)
-                self._refresh_collector_panel()
+                self._set_collector_busy(False)  # repaints badge + buttons right away
             self.root.after(0, done)
-        self._set_collector_busy(True)
+        self._set_collector_busy(True, kind)
         self.status.configure(text=busy_text)
         threading.Thread(target=work, daemon=True, name="grok-usage-collector-ctl").start()
 
