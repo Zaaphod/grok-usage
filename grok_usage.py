@@ -2571,8 +2571,9 @@ def day_in_week(day: str, wstart: datetime, wend: datetime) -> bool:
 WEEK_BUILD = "#2f9e6b"
 WEEK_BOT = "#9fd9b5"
 WEEK_API = "#5bb8a8"
-WEEK_CURSOR = "#7eb8c9"
-WEEK_CHAT = "#b8d98a"
+WEEK_CURSOR = "#4fc3f7"  # sky blue: Cursor (stack segments, legend chips, Cached share line)
+WEEK_CHAT = "#b48ef0"    # violet: Grok Chat (stack segments, legend chips, Cached share line)
+WEEK_OTHER = "#6b6967"   # grey: anything that is not Build, Bot, Chat or Cursor
 WEEK_OVER_BUILD = "#b33a3a"
 WEEK_OVER_BOT = "#e08a8a"
 WEEK_OVER_API = "#c45c5c"
@@ -3162,17 +3163,28 @@ def chart_week_budget(model: dict):
         target = day_targets[i]
         over_target = total > target
         dark, light = (WEEK_OVER_BUILD, WEEK_OVER_BOT) if over_target else (WEEK_BUILD, WEEK_BOT)
-        build = model["day_split"][i].get("grok-build") or 0.0
-        rest = max(total - build, 0.0)
+        split = model["day_split"][i] or {}
+        build = split.get("grok-build") or 0.0
+        extras = {"grok-chat": 0.0, "cursor": 0.0}
+        for p, v in split.items():
+            k = fold_stack_product(p)
+            if k in extras:
+                extras[k] += float(v or 0)
+        rest = max(total - build - sum(extras.values()), 0.0)
+        bot_part = min(float(split.get("grok-bot") or 0.0), rest)
+        other_part = max(rest - bot_part, 0.0)
+        if bot_part == 0.0 and not split:
+            bot_part, other_part = rest, 0.0  # no split known: keep the old light segment
         y = 0.0
-        if build:
-            ax.bar(i, build, width=width, bottom=y, color=dark,
-                   hatch=hatch, edgecolor=BG, linewidth=0.4, zorder=3)
-            y += build
-        if rest:
-            ax.bar(i, rest, width=width, bottom=y, color=light,
-                   hatch=hatch, edgecolor=BG, linewidth=0.4, zorder=3)
-            y += rest
+        # Build and Bot carry the green/red over-target shading; Chat, Cursor and
+        # Other keep their own colors so they stay identifiable.
+        segs = [(build, dark), (bot_part, light),
+                (extras["grok-chat"], WEEK_CHAT), (extras["cursor"], WEEK_CURSOR), (other_part, WEEK_OTHER)]
+        for val, col in segs:
+            if val > 0:
+                ax.bar(i, val, width=width, bottom=y, color=col,
+                       hatch=hatch, edgecolor=BG, linewidth=0.4, zorder=3)
+                y += val
         if current_i is not None and i == current_i:
             ax.bar(i, max(y, 0.01), width=width + 0.06, bottom=0,
                    fill=False, edgecolor=WEEK_TODAY_EDGE, linewidth=1.6, zorder=4)
@@ -3191,6 +3203,10 @@ def chart_week_budget(model: dict):
                 extra.append(f"Bld {build:.1f}")
             if bot:
                 extra.append(f"Bot {bot:.1f}")
+            if extras["grok-chat"] >= 0.05:
+                extra.append(f"Chat {extras['grok-chat']:.1f}")
+            if extras["cursor"] >= 0.05:
+                extra.append(f"Cur {extras['cursor']:.1f}")
             if extra:
                 label += "\n" + "  ".join(extra)
             ax.text(i, max(y, total, target) + 0.6, label, ha="center", va="bottom",
@@ -3219,6 +3235,21 @@ def chart_week_budget(model: dict):
     handles = [
         Patch(facecolor=WEEK_BUILD, edgecolor=BG, label="Grok Build (dark)"),
         Patch(facecolor=WEEK_BOT, edgecolor=BG, label="Grok Bot (light)"),
+    ]
+    # Chat / Cursor / Other legend entries only when this week has them.
+    seen = {"grok-chat": False, "cursor": False, "other": False}
+    for i in range(n):
+        split = model["day_split"][i] if i < len(model["day_split"]) else {}
+        for p, v in (split or {}).items():
+            k = fold_stack_product(p)
+            if k in seen and k not in ("grok-build", "grok-bot") and float(v or 0) > 0:
+                if p in ("grok-build", "grok-bot"):
+                    continue
+                seen[k] = True
+    for k, col in (("grok-chat", WEEK_CHAT), ("cursor", WEEK_CURSOR), ("other", WEEK_OTHER)):
+        if seen[k]:
+            handles.append(Patch(facecolor=col, edgecolor=BG, label=STACK_LABELS[k]))
+    handles += [
         Patch(facecolor=WEEK_OVER_BUILD, edgecolor=BG, label="Over target (red)"),
         Line2D([0], [0], color=WEEK_IDEAL, linestyle="--", linewidth=1.4, label=f"Ideal  {ideal:.1f}%"),
     ]
@@ -3230,16 +3261,27 @@ def chart_week_budget(model: dict):
     return fig
 
 
-STACK_ORDER = ("grok-build", "grok-bot", "other")
-STACK_LABELS = {"grok-build": "Grok Build", "grok-bot": "Grok Bot", "other": "Other"}
-STACK_COLORS = {"grok-build": WEEK_CARD_TEAL, "grok-bot": WEEK_CARD_ORANGE, "other": "#6b6967"}
+# Stack segments for Tokens per day / Dollars per day (and the extra segments on
+# This week's budget). Grok Chat and Cursor get their own segment; anything else
+# is "other". A segment and its legend entry are drawn only when it has data.
+STACK_ORDER = ("grok-build", "grok-bot", "grok-chat", "cursor", "other")
+STACK_LABELS = {"grok-build": "Grok Build", "grok-bot": "Grok Bot", "grok-chat": "Grok Chat",
+                "cursor": "Cursor", "other": "Other"}
+STACK_COLORS = {"grok-build": WEEK_CARD_TEAL, "grok-bot": WEEK_CARD_ORANGE, "grok-chat": WEEK_CHAT,
+                "cursor": WEEK_CURSOR, "other": WEEK_OTHER}
+STACK_CSV = {"grok-build": "build", "grok-bot": "bot", "grok-chat": "chat", "cursor": "cursor", "other": "other"}
 
 
 def fold_stack_product(product: str) -> str:
-    if product == "grok-build":
+    p = (product or "").strip().lower().replace("_", "-").replace(" ", "-")
+    if p == "grok-build":
         return "grok-build"
-    if product == "grok-bot":
+    if p == "grok-bot":
         return "grok-bot"
+    if p in ("grok-chat", "chat"):
+        return "grok-chat"
+    if p == "cursor" or p.startswith("cursor-"):
+        return "cursor"
     return "other"
 
 
@@ -3264,7 +3306,7 @@ def reset_day_buckets(wend: datetime, now: datetime | None = None, n: int = 30) 
 
 
 def compute_tokens_per_day(event_rows, live_tokens, buckets: list[dict]) -> dict:
-    """Reset-to-reset 24h token stacks (Build / Bot / Other) for the Tokens per day chart.
+    """Reset-to-reset 24h token stacks (Build / Bot / Chat / Cursor / Other) for the Tokens per day chart.
 
     Prefers stored billing items (non-free) bucketed by each event's timestamp.
     Buckets with no events are filled from query-daily-usage points assigned by
@@ -3272,7 +3314,7 @@ def compute_tokens_per_day(event_rows, live_tokens, buckets: list[dict]) -> dict
     """
     rows = [
         {"start": b["start"], "end": b["end"], "label": b["label"],
-         "grok-build": 0.0, "grok-bot": 0.0, "other": 0.0, "total": 0.0,
+         **{k: 0.0 for k in STACK_ORDER}, "total": 0.0,
          "source": ""}
         for b in buckets
     ]
@@ -3314,7 +3356,7 @@ def compute_tokens_per_day(event_rows, live_tokens, buckets: list[dict]) -> dict
             rows[i][fold_stack_product(prod)] += val
             rows[i]["source"] = "query-daily-usage"
     for row in rows:
-        row["total"] = row["grok-build"] + row["grok-bot"] + row["other"]
+        row["total"] = sum(row[k] for k in STACK_ORDER)
     sources = sorted({r["source"] for r in rows if r["source"]})
     note = "reset-to-reset 24h days"
     if ev_used:
@@ -3525,7 +3567,13 @@ def weekly_product_rates(live, week_tokens: dict) -> dict:
     live = live or {}
     budget_cents = float(live.get("budget_cents") or 0)
     used_cents = float(live.get("used_cents") or 0)
-    by = live.get("by_product_cents") or {}
+    by = dict(live.get("by_product_cents") or {})
+    # usage-status may spell Chat / Cursor differently; fold those onto the stack keys
+    # (Build and Bot keys are left exactly as they are).
+    for k in list(by):
+        canon = fold_stack_product(k)
+        if canon in ("grok-chat", "cursor") and k != canon and canon not in by:
+            by[canon] = by.pop(k)
     tokens = {p: float(t or 0) for p, t in (week_tokens or {}).items()}
     out: dict = {}
     rated_cents = 0.0
@@ -3563,7 +3611,12 @@ def weekly_product_rates(live, week_tokens: dict) -> dict:
 
 
 def compute_dollars_per_day(tpd, live, wstart, wend, live_cost=None) -> dict:
-    """Included $ per reset-to-reset day, stacked Build/Bot/Other, plus on-demand on top.
+    """Included $ per reset-to-reset day, stacked Build/Bot/Chat/Cursor/Other, plus on-demand on top.
+
+    Chat, Cursor and Other use their own usage-status $ when present; otherwise
+    they share the leftover used $ by tokens (the same rule "other" always had),
+    and on earlier weeks a non-Build/Bot rate from under 1M current-week tokens is
+    not applied.
 
     Each product is scaled with its own $/token from this week's usage-status
     dollars (weeklyIncludedUsageByProduct) and this week's tokens for that
@@ -3607,9 +3660,7 @@ def compute_dollars_per_day(tpd, live, wstart, wend, live_cost=None) -> dict:
             "start": r["start"], "end": r["end"], "label": r["label"],
             "estimated": not exact,
             "included": included,
-            "grok-build": parts["grok-build"],
-            "grok-bot": parts["grok-bot"],
-            "other": parts["other"],
+            **{k: parts[k] for k in STACK_ORDER},
             "ondemand": 0.0,
         }
         out_rows.append(row)
@@ -3651,7 +3702,7 @@ def compute_dollars_per_day(tpd, live, wstart, wend, live_cost=None) -> dict:
 
 
 def chart_tokens_per_day(model: dict):
-    """Stacked Build / Bot / Other tokens for the last ~30 reset-to-reset days."""
+    """Stacked Build / Bot / Chat / Cursor / Other tokens for the last ~30 reset-to-reset days."""
     apply_dark_rc()
     rows = [r for r in (model or {}).get("rows") or []]
     if not rows:
@@ -3673,7 +3724,7 @@ def chart_tokens_per_day(model: dict):
     ax.margins(y=0.08)
     ax.set_ylabel("Tokens (millions)")
     ax.set_title(model.get("title") or "Tokens per day")
-    ax.legend(loc="upper left", fontsize=8, ncol=3)
+    ax.legend(loc="upper left", fontsize=8, ncol=5)
     ax.grid(True, axis="y", alpha=0.35)
     # First and last labels, plus about six in between.
     step = max(1, (len(rows) - 1) // 7)
@@ -3690,7 +3741,7 @@ ONDEMAND_BAR = "#e8c547"
 
 
 def chart_dollars_per_day(model: dict):
-    """Stacked Build / Bot / Other included $ for the last ~30 reset-to-reset days."""
+    """Stacked Build / Bot / Chat / Cursor / Other included $ for the last ~30 reset-to-reset days."""
     apply_dark_rc()
     rows = [r for r in (model or {}).get("rows") or []]
     if not rows:
@@ -3718,8 +3769,9 @@ def chart_dollars_per_day(model: dict):
             ax.bar(i, od, bottom=bottom, width=width, color=ONDEMAND_BAR,
                    edgecolor=BG, linewidth=0.3, zorder=4)
     from matplotlib.patches import Patch
+    # Legend: only segments that have data in this window.
     handles = [Patch(facecolor=STACK_COLORS[k], edgecolor=BG, label=STACK_LABELS[k])
-               for k in STACK_ORDER]
+               for k in STACK_ORDER if any(float(r.get(k) or 0) > 0 for r in rows)]
     if has_od:
         handles.append(Patch(facecolor=ONDEMAND_BAR, edgecolor=BG, label="On-demand"))
     if has_est:
@@ -3990,7 +4042,7 @@ small,.dim{{color:{FG_DIM}}}
 {models_html}
 <table><tr><th>Product</th><th>Tokens this week</th><th>Token share</th><th>Weekly included $</th><th>Share of weekly budget</th></tr>{''.join(rows)}</table>
 <h2>Tokens per day</h2>
-<p class=note>Each bar is one 24h day from the live reset time to the same time the next day (the same reset-to-reset days as This week's budget), for the last 30 of those days. Stacked by Grok Build, Grok Bot, and Other. Built from stored grok.com billing items when those are present, otherwise from query-daily-usage points assigned into the same buckets.</p>
+<p class=note>Each bar is one 24h day from the live reset time to the same time the next day (the same reset-to-reset days as This week's budget), for the last 30 of those days. Stacked by Grok Build, Grok Bot, Grok Chat and Cursor (each only when it has usage), and Other. Built from stored grok.com billing items when those are present, otherwise from query-daily-usage points assigned into the same buckets.</p>
 {img_tag(ctx['png_daily']) if ctx.get('png_daily') else ''}
 {cache_html}
 {('<h2>Cached share of input per day</h2><p class=note>Percent of prompt-side tokens that were cached prompt tokens, for each reset-to-reset day that has a stored usage split. query-daily-usage totals are not used here; they do not break out cache.</p>' + img_tag(ctx['png_cached'])) if ctx.get('png_cached') else ''}
@@ -4465,14 +4517,13 @@ def write_outputs(ctx: dict) -> None:
                 "label": r["label"],
                 "start_et": et(r["start"]),
                 "end_et": et(r["end"]),
-                "build_tokens": int(round(r["grok-build"])),
-                "bot_tokens": int(round(r["grok-bot"])),
-                "other_tokens": int(round(r["other"])),
+                **{f"{STACK_CSV[k]}_tokens": int(round(r[k])) for k in STACK_ORDER},
                 "total_tokens": int(round(r["total"])),
                 "source": r.get("source") or "",
             })
         write_csv(OUT_DIR / "tokens-per-day.csv", drows,
-                  ["label", "start_et", "end_et", "build_tokens", "bot_tokens", "other_tokens", "total_tokens", "source"])
+                  ["label", "start_et", "end_et"] + [f"{STACK_CSV[k]}_tokens" for k in STACK_ORDER]
+                  + ["total_tokens", "source"])
     dpd = ctx.get("dollars_per_day") or {}
     if dpd.get("rows"):
         drows = []
@@ -4481,16 +4532,14 @@ def write_outputs(ctx: dict) -> None:
                 "label": r["label"],
                 "start_et": et(r["start"]),
                 "end_et": et(r["end"]),
-                "build_dollars": round(r["grok-build"], 4),
-                "bot_dollars": round(r["grok-bot"], 4),
-                "other_dollars": round(r["other"], 4),
+                **{f"{STACK_CSV[k]}_dollars": round(r[k], 4) for k in STACK_ORDER},
                 "included_dollars": round(r["included"], 4),
                 "ondemand_dollars": round(r["ondemand"], 4),
                 "estimated": "yes" if r.get("estimated") else "",
             })
         write_csv(OUT_DIR / "dollars-per-day.csv", drows,
-                  ["label", "start_et", "end_et", "build_dollars", "bot_dollars", "other_dollars",
-                   "included_dollars", "ondemand_dollars", "estimated"])
+                  ["label", "start_et", "end_et"] + [f"{STACK_CSV[k]}_dollars" for k in STACK_ORDER]
+                  + ["included_dollars", "ondemand_dollars", "estimated"])
     if model.get("buckets"):
         brows = []
         for i, b in enumerate(model["buckets"]):
@@ -5103,7 +5152,7 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
             tok = ""
             if t28:
                 tok = (f" tokens Build {t28['grok-build']:,.0f} / Bot {t28['grok-bot']:,.0f}")
-            inc = nov28["grok-build"] + nov28["grok-bot"] + nov28["other"]
+            inc = sum(nov28[k] for k in STACK_ORDER)
             bshare = (100 * nov28["grok-build"] / inc) if inc else 0
             log(f"  Nov 28 dollars: Build {fmt_dollars(nov28['grok-build'])} / "
                 f"Bot {fmt_dollars(nov28['grok-bot'])} "
