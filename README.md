@@ -12,6 +12,8 @@ A desktop dashboard and a portable background collector for your xAI / grok.com 
 - Optional remote collector that fetches on a schedule and publishes a snapshot the viewer can open instantly.
 - Window position, size, and table column widths remembered per user.
 - Collector Start / Stop / Run now / Update cookie over SSH when you configure a host (the cookie is never logged).
+- Collector status badge in the window (Running, scheduled, last success).
+- Daily end-of-day goal: a marker on the weekly included usage bar, plus an "End today at ≤ X%" line with the current usage repeated.
 - Optional notify hook after the first load or a crash (a command you set in config; nothing is called if it is unset).
 - Export-CSV fallback if the live session is missing.
 
