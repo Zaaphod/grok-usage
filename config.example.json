@@ -1,0 +1,20 @@
+{
+  "xai_team_id": "",
+  "timezone": "America/New_York",
+  "snapshot_dir": "",
+  "csv_search_dirs": [],
+  "notify_command": "",
+  "notify_job": "grok-usage",
+  "icon_dir": "",
+  "app_user_model_id": "GrokUsage.App",
+  "collector": {
+    "ssh_host": "",
+    "ssh_key": "",
+    "remote_python": "python3",
+    "remote_script": "/opt/grok-usage/grok_usage_collector.py",
+    "remote_config": "/etc/grok-usage/collector.env",
+    "start_command": "",
+    "stop_command": "",
+    "status_command": ""
+  }
+}
