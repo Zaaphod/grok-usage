@@ -1,0 +1,42 @@
+# Secrets and local config — never commit these
+config.json
+app.json
+*.env
+!collector.env.example
+!config.example.json
+live_cookie.bin
+management.key
+settings.json
+
+# Runtime data
+store/
+snapshots/
+*.sqlite
+*.sqlite-*
+*.sqlite-wal
+*.sqlite-shm
+output/
+logs/
+*.log
+api_daily_cache.json
+usage-from-collector.sqlite
+collector-status.json
+collector-alert.json
+collector-alert-ack.json
+collector-cron.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env/
+.Python
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
