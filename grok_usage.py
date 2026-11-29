@@ -5587,6 +5587,91 @@ def collector_state(status: dict | None, cron_enabled: bool | None, busy: str | 
     return {"key": "running", "text": "\u25cf Running", "color": COLL_GREEN}
 
 
+COLL_FONT_NAME = "GrokUsageCollectorFont"
+
+
+def setup_collector_styles(root, style):
+    """One named font for the collector buttons, label, badge and status text.
+
+    The button style is configured first; then its font is read back from the
+    style (style.lookup) and resolved with tkfont.Font(...).actual(), which
+    includes Tk's DPI scaling. That exact font is registered as the named font
+    COLL_FONT_NAME and applied to every collector style (buttons and labels),
+    so the collector text is the same family, size and weight as the button
+    text by construction. Returns the tkinter.font.Font object.
+    """
+    import tkinter as tk
+    import tkinter.font as tkfont
+    style.configure("Coll.TButton", font=COLL_FONT)
+    src = style.lookup("Coll.TButton", "font") or "TkDefaultFont"
+    actual = tkfont.Font(root=root, font=src).actual()
+    try:
+        font = tkfont.Font(root=root, name=COLL_FONT_NAME, exists=False, **actual)
+    except tk.TclError:
+        font = tkfont.Font(root=root, name=COLL_FONT_NAME, exists=True)
+        font.configure(**actual)
+    style.configure("Coll.TButton", font=COLL_FONT_NAME)
+    style.map("Coll.TButton", background=[("active", "#343a46"), ("disabled", "#22252b")],
+              foreground=[("disabled", "#5f6570")])
+    style.configure("CollStart.TButton", font=COLL_FONT_NAME, background=COLL_START_BG,
+                    foreground="#ffffff", bordercolor=COLL_GREEN)
+    style.map("CollStart.TButton", background=[("active", "#34914a"), ("disabled", "#22252b")],
+              foreground=[("disabled", "#5f6570")])
+    style.configure("CollStop.TButton", font=COLL_FONT_NAME, bordercolor=COLL_RED)
+    style.map("CollStop.TButton", background=[("active", "#4a2b2b"), ("disabled", "#22252b")],
+              foreground=[("disabled", "#5f6570")])
+    # Same ink as the button text (FG), so the line does not read smaller than the buttons.
+    style.configure("Coll.TLabel", background=BG, foreground=FG, font=COLL_FONT_NAME)
+    return font
+
+
+def self_test_collector_font() -> tuple[bool, str]:
+    """Hidden check (the root is withdrawn and never mapped): collector text font == button font."""
+    import tkinter as tk
+    import tkinter.font as tkfont
+    from tkinter import ttk
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        style = ttk.Style(root)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("TButton", background=BG_PANEL, foreground=FG, padding=(14, 5))
+        # Keep a reference: a tkinter Font object deletes its named Tk font when collected.
+        font_obj = setup_collector_styles(root, style)
+        row = ttk.Frame(root)
+        btn = ttk.Button(row, text="Run now", style="Coll.TButton")
+        lbl = ttk.Label(row, text="Run now", style="Coll.TLabel")
+        badge = tk.Label(row, text="Run now", font=COLL_FONT_NAME)
+        for w in (btn, lbl, badge):
+            w.pack(side="left")
+        root.update_idletasks()
+        def act(f):
+            return tkfont.Font(root=root, font=f).actual()
+        fonts = {
+            "Coll.TButton": act(style.lookup("Coll.TButton", "font")),
+            "CollStart.TButton": act(style.lookup("CollStart.TButton", "font")),
+            "CollStop.TButton": act(style.lookup("CollStop.TButton", "font")),
+            "Coll.TLabel": act(style.lookup("Coll.TLabel", "font")),
+            "badge": act(str(badge.cget("font"))),
+        }
+        ref = fonts["Coll.TButton"]
+        bad = [k for k, v in fonts.items() if v != ref]
+        if ref != act(COLL_FONT):
+            bad.append(f"Coll.TButton vs COLL_FONT {act(COLL_FONT)}")
+        m = tkfont.Font(root=root, font=COLL_FONT_NAME).measure("Run now")
+        detail = (f"{COLL_FONT_NAME} = {ref.get('family')} {ref.get('size')} {ref.get('weight')} "
+                  f"(tk scaling {float(root.tk.call('tk', 'scaling')):.3f}, 'Run now' {m}px)")
+        del font_obj
+        if bad:
+            return False, "mismatch: " + ", ".join(f"{k}={fonts.get(k, '')}" for k in bad) + "; " + detail
+        return True, "ok: buttons, label, badge and status text all use " + detail
+    finally:
+        root.destroy()
+
+
 def format_status_line(status: dict, cron_enabled: bool | None = None) -> str:
     """One-line collector status for the panel. Times already stored as *local ET* when possible."""
     parts = []
@@ -5790,18 +5875,9 @@ class UsageApp:
         style.configure("Big.TLabel", background=BG, foreground=FG, font=("Segoe UI", 28, "bold"))
         style.configure("TButton", background=BG_PANEL, foreground=FG, padding=(14, 5))
         style.map("TButton", background=[("active", "#343a46"), ("disabled", "#2a2d35")])
-        # Collector buttons share COLL_FONT with the status text. Disabled = dim text.
-        style.configure("Coll.TButton", font=COLL_FONT)
-        style.map("Coll.TButton", background=[("active", "#343a46"), ("disabled", "#22252b")],
-                  foreground=[("disabled", "#5f6570")])
-        style.configure("CollStart.TButton", font=COLL_FONT_BOLD, background=COLL_START_BG,
-                        foreground="#ffffff", bordercolor=COLL_GREEN)
-        style.map("CollStart.TButton", background=[("active", "#34914a"), ("disabled", "#22252b")],
-                  foreground=[("disabled", "#5f6570")])
-        style.configure("CollStop.TButton", font=COLL_FONT_BOLD, bordercolor=COLL_RED)
-        style.map("CollStop.TButton", background=[("active", "#4a2b2b"), ("disabled", "#22252b")],
-                  foreground=[("disabled", "#5f6570")])
-        style.configure("Coll.TLabel", background=BG, foreground=FG_DIM, font=COLL_FONT)
+        # Collector buttons and collector text share one named Tk font, read from the
+        # button style itself (see setup_collector_styles). Disabled = dim text.
+        self.coll_font = setup_collector_styles(self.root, style)  # keep: Font objects delete their named font when collected
         style.configure("Treeview", background=BG_PANEL, foreground=FG, fieldbackground=BG_PANEL, rowheight=24)
         style.configure("Treeview.Heading", background="#2f3440", foreground=FG, relief="flat")
         style.map("Treeview", background=[("selected", "#3d5a80")], foreground=[("selected", FG)])
@@ -5835,7 +5911,7 @@ class UsageApp:
         collector.pack(fill="x", pady=(6, 0), **pad)
         ttk.Label(collector, text="Collector", style="Coll.TLabel").pack(side="left")
         self.collector_badge = tk.Label(collector, text="\u25cf Checking\u2026", bg=BG, fg=COLL_GREY,
-                                        font=COLL_FONT_BOLD)
+                                        font=COLL_FONT_NAME)
         self.collector_badge.pack(side="left", padx=(10, 0))
         self.collector_status = ttk.Label(collector, style="Coll.TLabel", text="(checking…)")
         self.collector_status.pack(side="left", padx=(10, 8))
@@ -7228,6 +7304,8 @@ def parse_args() -> argparse.Namespace:
                     help="Do not use the collector snapshot; fetch from grok.com (incremental).")
     ap.add_argument("--config", help="App config JSON (paths, team id, notify hook, collector SSH). Overrides GROK_USAGE_CONFIG.")
     ap.add_argument("--settings-file", help="Use this settings JSON instead of the per-user settings.json.")
+    ap.add_argument("--test-collector-font", action="store_true",
+                    help="Hidden check that the collector text uses the same font as its buttons, then exit.")
     ap.add_argument("--test-window-settings", action="store_true",
                     help="Hidden window size save/restore self-test, then exit. Use with --settings-file.")
     return ap.parse_args()
@@ -7241,6 +7319,13 @@ def main() -> int:
         apply_app_config(Path(args.config))
     if args.settings_file:
         SETTINGS_FILE = Path(args.settings_file)
+    if getattr(args, "test_collector_font", False):
+        try:
+            ok, detail = self_test_collector_font()
+        except Exception as ex:
+            ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
+        log("Collector font self-test: " + detail)
+        return 0 if ok else 1
     if args.test_window_settings:
         if not args.settings_file:
             log("error: --test-window-settings requires --settings-file")
