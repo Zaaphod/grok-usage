@@ -23,7 +23,7 @@ You will:
 
 A Management API key is optional. Do not ask for one during first setup. The cookie is enough to get the window working.
 
-**Do not set up a hidden 5-minute background refresh for a normal desktop install.** The app itself does not poll. It fetches once when the window opens, and again only when they click Refresh. A background collector is optional later, and only if they clearly want always-on updates or already have an always-on machine for that (see section 4).
+**Do not set up a hidden 5-minute background refresh for a normal desktop install.** The app itself does not poll the network. It fetches once when the window opens, and again only when they click Refresh. If a collector snapshot folder is configured, the open window also checks that snapshot file's time and size about every 45 seconds (a file check only) and redraws on its own when the collector publishes new data. A background collector is optional later, and only if they clearly want always-on updates or already have an always-on machine for that (see section 4).
 
 ---
 
@@ -291,7 +291,7 @@ Do not ask them to run a test command. If you want an extra check, run `python3 
 
 ## 4. Optional: a background collector (skip for a normal desktop install)
 
-**Default: skip this section.** The desktop app does not auto-refresh or poll usage data. It fetches once at startup and again only when the person clicks Refresh. For a normal computer, that is enough. Do not create a hidden 5-minute Task Scheduler job, launchd agent, cron line, or systemd timer unless they clearly ask for always-on updates, or they already have an always-on machine (a NAS, a Raspberry Pi, or a computer that stays on) and want a snapshot waiting when they open the window.
+**Default: skip this section.** The desktop app does not poll grok.com or xAI. It fetches once at startup and again only when the person clicks Refresh. When a collector snapshot exists, the window redraws automatically when that snapshot changes (a file time and size check about every 45 seconds, with no network). For a normal computer, that is enough. Do not create a hidden 5-minute Task Scheduler job, launchd agent, cron line, or systemd timer unless they clearly ask for always-on updates, or they already have an always-on machine (a NAS, a Raspberry Pi, or a computer that stays on) and want a snapshot waiting when they open the window.
 
 If you do set one up, do it yourself and tell them in plain language:
 
@@ -346,7 +346,7 @@ Do the removal yourself. Then tell them, in plain language, that it is gone. Not
 
 These are the technical details you may need. Keep them out of messages to the person.
 
-**Why there is no default 5-minute task.** In `grok_usage.py` the GUI section states: "No auto-refresh or polling of usage data. Fetch once at startup and again only when the user clicks Refresh." The one-minute `after()` timer only updates the "Last refreshed" age label; it does not touch the network. `SNAPSHOT_FRESH_SEC` (default 20 minutes) is only about whether a collector snapshot is fresh enough to open without a live fetch. The collector script has no built-in scheduler; it exits with an error unless you pass `--once`, `--status`, `--update-cookie`, `--update-key`, or `--seed`.
+**Why there is no default 5-minute task.** In `grok_usage.py` the GUI section states: "No network polling. Fetch once at startup and again when the user clicks Refresh." The one-minute `after()` timer only updates the "Last refreshed" age label. The auto-refresh timer (`AUTO_REFRESH_SEC`, 45 seconds) only checks the published snapshot file's time and size, and redraws from it when it changes. Neither timer touches the network. `SNAPSHOT_FRESH_SEC` (default 20 minutes) is only about whether a collector snapshot is fresh enough to open without a live fetch. The collector script has no built-in scheduler; it exits with an error unless you pass `--once`, `--status`, `--update-cookie`, `--update-key`, or `--seed`.
 
 **If you do schedule a collector.** Run only `grok_usage_collector.py --once --config /path/to/collector.env` every 5 minutes, hidden. Do not schedule the desktop app.
 
