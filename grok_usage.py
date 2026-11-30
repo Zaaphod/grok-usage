@@ -3083,7 +3083,10 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         used_so_far += day_pct[i]
 
     today_pct = day_pct[current_i] if current_i is not None else 0.0
-    left_today = adjusted - today_pct
+    # Today's own target is the same adjusted number as day_targets[today]; the
+    # bar color, the white tick and the "End today" header all use it.
+    today_target = day_targets[current_i] if current_i is not None else 0.0
+    left_today = today_target - today_pct
     today_end = buckets[current_i]["end"] if current_i is not None else None
     today_start = buckets[current_i]["start"] if current_i is not None else None
     time_left = (today_end - now).total_seconds() if today_end else 0
@@ -3098,6 +3101,7 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         "ideal": ideal,
         "adjusted": adjusted,
         "day_targets": day_targets,
+        "today_target": today_target,
         "used_before": used_before,
         "days_left": days_left,
         "estimated": estimated,
@@ -3187,7 +3191,9 @@ def chart_week_budget(model: dict):
             continue
         total = model["day_pct"][i]
         target = day_targets[i]
-        over_target = total > target
+        if current_i is not None and i == current_i and model.get("today_target") is not None:
+            target = float(model["today_target"])  # same number as the End today header
+        over_target = total > target + 1e-9
         dark, light = (WEEK_OVER_BUILD, WEEK_OVER_BOT) if over_target else (WEEK_BUILD, WEEK_BOT)
         split = model["day_split"][i] or {}
         build = split.get("grok-build") or 0.0
@@ -3215,9 +3221,9 @@ def chart_week_budget(model: dict):
         if current_i is not None and i == current_i:
             ax.bar(i, max(y, 0.01), width=width + 0.06, bottom=0,
                    fill=False, edgecolor=WEEK_TODAY_EDGE, linewidth=1.6, zorder=4)
-        # Past days only: a short tick at that day's own adjusted target.
-        # Today is marked by the translucent target bar and the Adjusted line.
-        if current_i is None or i < current_i:
+        # Past days and today: a short white tick at that day's own target
+        # (for today, the same number as the "End today" header).
+        if current_i is None or i <= current_i:
             tick = width * 0.42
             ax.plot([i - tick, i + tick], [target, target],
                     color="#f4f0e6", linewidth=1.6, zorder=7, solid_capstyle="butt")
