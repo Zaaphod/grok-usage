@@ -377,7 +377,7 @@ COLL_GREY = "#8b949e"    # unknown (store not reachable / no cron state)
 COLL_START_BG = "#2b7a3d"  # Start highlighted when the collector is stopped
 COLL_STALE_S = 15 * 60   # no success in this long while scheduled = stale
 COLL_START_GRACE_S = 7 * 60  # after Start, wait this long before calling it stale
-# Daily target (even pace through the weekly allowance).
+# Daily target (adjusted pace: what is left of the week spread over the days left).
 TARGET_BLUE = "#8fd3ff"  # light blue: today's goal text and the marker on the weekly bar
 TARGET_OK = "#3fb950"    # current usage at or under today's goal
 TARGET_AMBER = "#f0b429"  # over by up to TARGET_RED_OVER points
@@ -5589,41 +5589,41 @@ def notify_collector_alert(alert: dict) -> None:
     ack_collector_alert(alert)
 
 
-def daily_end_target(wstart: datetime, wend: datetime, now: datetime | None = None) -> dict | None:
-    """Even-pace end-of-today goal for the weekly included allowance.
+def daily_end_target(model: dict | None) -> dict | None:
+    """End-of-today goal for the weekly included allowance, on the ADJUSTED pace.
 
-    Formula:
-        goal_end = min(next ET midnight after now, wend)
-        target%  = 100 * clamp((goal_end - wstart) / (wend - wstart), 0, 1)
-
-    wstart / wend are the reset-to-reset week from weekly_window() (live
-    resetsAt from grok.com, or the last known reset rolled forward 7 days).
-    wend - wstart is the 7-day week, so this is "days elapsed by tonight's
-    midnight / 7 x 100%". The reset is mid-day (e.g. 8:39 PM ET), so:
-      - on the day the week started, only the hours after the reset count
-        (e.g. 3h21m / 7 days = 2.0% by midnight);
-      - on the day the week ends, the goal is capped at the reset time and is
-        100% ("by the reset" instead of "by midnight").
-    Times are aware datetimes; ET midnight comes from ZoneInfo, so DST is right.
+    Formula (all in % of the weekly allowance):
+        today_target = (100 - used_before) / days_left      (days left incl. today)
+        goal         = used_before + today_target
+    used_before is the week % used before today's 24h day started (days start at
+    the weekly reset time). today_target is the same number as the week chart's
+    Adjusted line, today's bar color and today's white tick, so they all agree.
+    Example: 72.2% used before today, 2 days left -> 72.2 + 27.8 / 2 = 86.1%.
+    The goal is reached at the end of today's 24h day (the next reset-time
+    boundary; on the last day that is the weekly reset itself).
     """
-    if not wstart or not wend:
+    m = model or {}
+    if m.get("current_i") is None or not m.get("days_left"):
         return None
-    now = (now or datetime.now(timezone.utc)).astimezone(TZ)
-    span = (wend - wstart).total_seconds()
-    if span <= 0:
-        return None
-    tomorrow = now.date() + timedelta(days=1)
-    midnight = datetime(tomorrow.year, tomorrow.month, tomorrow.day, tzinfo=TZ)
-    ends_at_reset = wend <= midnight
-    goal_end = wend if ends_at_reset else midnight
-    frac = (goal_end - wstart).total_seconds() / span
-    pct = 100.0 * min(max(frac, 0.0), 1.0)
-    when = (f"by the reset at {goal_end.astimezone(TZ).strftime('%I:%M %p').lstrip('0')} ET"
-            if ends_at_reset else "by midnight ET")
+    used_before = float(m.get("used_before") or 0.0)
+    today_target = m.get("today_target")
+    if today_target is None:
+        today_target = m.get("adjusted") or 0.0
+    today_target = max(float(today_target), 0.0)
+    pct = min(used_before + today_target, 100.0)
+    end = m.get("today_end")
+    if end:
+        t = end.astimezone(TZ).strftime("%I:%M %p").lstrip("0")
+        when = (f"by the reset at {t} ET" if m.get("days_left") == 1
+                else f"by {t} ET (end of today's 24h)")
+    else:
+        when = "by the end of today's 24h"
     return {
         "pct": pct,
-        "goal_end": goal_end,
-        "ends_at_reset": ends_at_reset,
+        "today_target": today_target,
+        "used_before": used_before,
+        "days_left": int(m.get("days_left") or 0),
+        "goal_end": end,
         "label": f"End today at \u2264 {pct:.1f}%",
         "short": f"Today's goal {pct:.1f}%",
         "when": when,
@@ -6228,7 +6228,8 @@ class UsageApp:
             self.target_label.configure(text=tgt["label"])
             if now_pct is None:
                 self.target_now.configure(text="Now: \u2014", fg=FG_DIM)
-                sub = f"even pace through this week's included allowance, {tgt['when']}"
+                sub = (f"adjusted pace: {tgt['used_before']:.1f}% used before today + "
+                       f"{tgt['today_target']:.1f}% for today ({tgt['days_left']} days left incl. today), {tgt['when']}")
             else:
                 diff = now_pct - tgt["pct"]
                 self.target_now.configure(text=f"Now: {now_pct:.1f}%", fg=target_usage_color(now_pct, tgt["pct"]))
@@ -6236,17 +6237,18 @@ class UsageApp:
                     room = f"{diff:.1f} points over today's goal"
                 else:
                     room = f"{-diff:.1f} points of room left today"
-                sub = f"{room}\neven pace through this week's included allowance, {tgt['when']}"
+                sub = (f"{room}\nadjusted pace: {tgt['used_before']:.1f}% used before today + "
+                       f"{tgt['today_target']:.1f}% for today ({tgt['days_left']} days left incl. today), {tgt['when']}")
             self.target_sub.configure(text=sub)
         except Exception:
             pass
 
     def _tick_daily_target(self) -> None:
-        """Once a minute: recompute today's goal (it changes at ET midnight); repaint only if it moved."""
+        """Once a minute: recompute today's goal from the week model; repaint only if it moved."""
         ctx = self.ctx or {}
         if not ctx.get("wstart"):
             return
-        tgt = daily_end_target(ctx.get("wstart"), ctx.get("wend"))
+        tgt = daily_end_target(ctx.get("week"))
         old = self._daily_target
         if tgt and old and abs(tgt["pct"] - old["pct"]) < 0.05 and tgt["when"] == old["when"]:
             return
@@ -6318,7 +6320,7 @@ class UsageApp:
             c.create_rectangle(bx, bar_y, bx + bot_w, bar_y + bar_h, fill=WEEK_CARD_ORANGE, outline=WEEK_CARD_ORANGE)
         foot_y = 124
         if has_goal:
-            # Light blue marker at today's even-pace goal, label just under the bar.
+            # Light blue marker at today's adjusted-pace goal, label just under the bar.
             tp = min(max(float(info["target_pct"]), 0.0), 100.0)
             mx = bar_x1 + bar_w * tp / 100.0
             c.create_line(mx, bar_y - 9, mx, bar_y + bar_h + 5, fill=TARGET_BLUE, width=3)
@@ -6401,7 +6403,7 @@ class UsageApp:
 
         self._clear(self.tiles)
         card_info = week_included_card(live, model)
-        self._daily_target = daily_end_target(ctx.get("wstart"), ctx.get("wend"))
+        self._daily_target = daily_end_target(model)
         if card_info and self._daily_target:
             card_info["target_pct"] = self._daily_target["pct"]
             card_info["target_label"] = self._daily_target["short"]
