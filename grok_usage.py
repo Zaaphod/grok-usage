@@ -5341,6 +5341,72 @@ def snapshot_is_fresh(path: Path, max_age: float = SNAPSHOT_FRESH_SEC) -> bool:
     return m is not None and (time.time() - m) <= max_age
 
 
+AUTO_REFRESH_SEC = 45        # how often the window checks the snapshot signature
+AUTO_REFRESH_SETTLE_SEC = 5  # the new signature must hold this long before reloading
+
+
+def snapshot_signature() -> tuple | None:
+    """(mtime_ns, size) of the published collector snapshot, or None if absent.
+
+    Only a stat: no network, nothing is read or locked.
+    """
+    try:
+        src = NAS_SNAPSHOT
+        if not str(src) or str(src) == "." or not src.is_file():
+            return None
+        st = src.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def autorefresh_step(current, loaded, pending):
+    """Decide what the auto-refresh timer does. Returns (action, new_pending).
+
+    action: "none" (no snapshot or unchanged), "wait" (changed; check again
+    after AUTO_REFRESH_SETTLE_SEC), or "reload" (changed and stable).
+    """
+    if current is None or current == loaded:
+        return "none", None
+    if current != pending:
+        return "wait", current
+    return "reload", None
+
+
+def self_test_autorefresh() -> tuple[bool, str]:
+    """No window: check the decision rules and that a file change changes the signature."""
+    import tempfile
+    global NAS_SNAPSHOT
+    checks = [
+        (autorefresh_step(None, None, None), ("none", None)),
+        (autorefresh_step((1, 2), (1, 2), None), ("none", None)),
+        (autorefresh_step((1, 3), (1, 2), None), ("wait", (1, 3))),
+        (autorefresh_step((1, 4), (1, 2), (1, 3)), ("wait", (1, 4))),
+        (autorefresh_step((1, 3), (1, 2), (1, 3)), ("reload", None)),
+        (autorefresh_step((1, 3), None, (1, 3)), ("reload", None)),
+    ]
+    for got, want in checks:
+        if got != want:
+            return False, f"autorefresh_step gave {got}, expected {want}"
+    saved = NAS_SNAPSHOT
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            NAS_SNAPSHOT = Path(d) / "usage.sqlite"
+            if snapshot_signature() is not None:
+                return False, "missing snapshot did not give None"
+            NAS_SNAPSHOT.write_bytes(b"a")
+            a = snapshot_signature()
+            time.sleep(0.05)
+            NAS_SNAPSHOT.write_bytes(b"ab")
+            b = snapshot_signature()
+            if a is None or b is None or a == b:
+                return False, f"signature did not change ({a} -> {b})"
+    finally:
+        NAS_SNAPSHOT = saved
+    return True, (f"ok: decision rules and file signature work; checks every {AUTO_REFRESH_SEC}s, "
+                  f"reloads after {AUTO_REFRESH_SETTLE_SEC}s settle")
+
+
 def copy_nas_snapshot_to_cache() -> Path | None:
     """Copy the published snapshot off the share, then open the local copy.
 
@@ -5801,8 +5867,14 @@ def format_status_line(status: dict, cron_enabled: bool | None = None) -> str:
 
 
 # ----------------------------------------------------------------- GUI
-# No auto-refresh or polling of usage data. Fetch once at startup and again only
-# when the user clicks Refresh. The Refresh button is disabled while a fetch
+# No network polling. Fetch once at startup and again when the user clicks
+# Refresh. Auto-refresh: every AUTO_REFRESH_SEC a hidden background thread
+# stats the collector snapshot (usage.sqlite: mtime + size, no network, no
+# data read). When that signature changes and stays the same for
+# AUTO_REFRESH_SETTLE_SEC (so a half-written file is never loaded), the
+# window reloads quietly from the snapshot: no progress bar, no popup, no
+# focus change, window geometry and scroll position kept. A failed quiet
+# reload keeps the current view. The Refresh button is disabled while a fetch
 # runs. "Last refreshed <age> (<time ET>)" is shown next to it and retimed once
 # a minute with Tk after() — no network, no notify command, no focus change.
 # Matplotlib figures and Tk widgets are created and destroyed only on the UI thread.
@@ -5948,6 +6020,11 @@ class UsageApp:
         self._collector_busy = None  # None | "start" | "stop" | "run" | "cookie"
         self._collector_started_epoch = None
         self._daily_target = None
+        # Auto-refresh (snapshot signature watch; see the GUI header comment).
+        self._snap_loaded_sig = None
+        self._snap_pending_sig = None
+        self._auto_after_id = None
+        self._auto_checking = False
         self._refresh_count = 0
         def _tk_exc(exc, val, tb):
             crash_log(f"Tk callback {getattr(exc, '__name__', exc)}", val)
@@ -6143,6 +6220,7 @@ class UsageApp:
             self.root.after(50, self._start_fetch)
         self.root.after(200, self._refresh_collector_panel)
         self._ensure_collector_clock()
+        self._schedule_autorefresh()
 
     def _on_wheel(self, event):
         self.scroller.yview_scroll(int(-event.delta / 120), "units")
@@ -6800,6 +6878,13 @@ class UsageApp:
                 pass
         self._save_settings_now()
         self._cancel_age_clock()
+        auto = getattr(self, "_auto_after_id", None)
+        self._auto_after_id = None
+        if auto is not None:
+            try:
+                self.root.after_cancel(auto)
+            except Exception:
+                pass
         hid = getattr(self, "_hide_after_id", None)
         self._hide_after_id = None
         if hid is not None:
@@ -6813,8 +6898,56 @@ class UsageApp:
         except Exception:
             pass
 
+    def _schedule_autorefresh(self, delay_s: float | None = None) -> None:
+        """(Re)arm the single auto-refresh timer. Hidden; never touches focus or geometry."""
+        if getattr(self.args, "force_fetch", False) or getattr(self.args, "test_refreshes", 0) \
+                or getattr(self.args, "screenshot", None):
+            return
+        aid = self._auto_after_id
+        self._auto_after_id = None
+        if aid is not None:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+        try:
+            ms = int(1000 * (AUTO_REFRESH_SEC if delay_s is None else delay_s))
+            self._auto_after_id = self.root.after(ms, self._autorefresh_tick)
+        except Exception:
+            self._auto_after_id = None
+
+    def _autorefresh_tick(self) -> None:
+        self._auto_after_id = None
+        if self._fetching or self._auto_checking or self._collector_busy:
+            self._schedule_autorefresh()
+            return
+        self._auto_checking = True
+
+        def work():
+            sig = snapshot_signature()  # stat only, off the UI thread (G: can be slow)
+            try:
+                self.root.after(0, lambda s=sig: self._autorefresh_result(s))
+            except Exception:
+                pass
+
+        threading.Thread(target=work, daemon=True, name="grok-usage-autorefresh").start()
+
+    def _autorefresh_result(self, sig) -> None:
+        self._auto_checking = False
+        try:
+            action, self._snap_pending_sig = autorefresh_step(sig, self._snap_loaded_sig, self._snap_pending_sig)
+            if action == "reload" and not self._fetching:
+                log("Auto-refresh: collector snapshot changed; reloading quietly")
+                self._start_fetch(write_files=False, notify=False, from_store=True, quiet=True)
+            elif action == "wait":
+                self._schedule_autorefresh(AUTO_REFRESH_SETTLE_SEC)
+                return
+        except Exception as ex:
+            crash_log(f"Auto-refresh check failed: {type(ex).__name__}", ex)
+        self._schedule_autorefresh()
+
     def _start_fetch(self, write_files: bool | None = None, notify: bool = True,
-                    from_store: bool | None = None) -> None:
+                    from_store: bool | None = None, quiet: bool = False) -> None:
         # Called at startup (notify=True, one optional notify) and by Refresh (notify=False).
         # The age clock never calls this. Startup prefers a collector snapshot (from_store=None);
         # Refresh is the manual network fallback (from_store=False).
@@ -6828,13 +6961,20 @@ class UsageApp:
             self.refresh_btn.configure(state="disabled")
         except Exception:
             pass
-        self._set_progress("Starting…", 0, 4)
+        if not quiet:
+            self._set_progress("Starting…", 0, 4)
+        progress = (lambda *_a: None) if quiet else self._progress_from_worker
 
         def work():
             ctx = None
+            snap_sig = None
             try:
                 use_store = from_store
                 cache = None
+                if use_store is not False:
+                    # Signature BEFORE the copy: if the collector writes again
+                    # during the copy, the next check sees a newer signature.
+                    snap_sig = snapshot_signature()
                 if use_store is None:
                     cache = copy_nas_snapshot_to_cache()
                     use_store = cache is not None
@@ -6842,13 +6982,15 @@ class UsageApp:
                     cache = copy_nas_snapshot_to_cache()
                     if cache is None:
                         use_store = False
+                        if quiet:
+                            raise OSError("collector snapshot could not be copied")
                 if use_store:
                     ctx = collect_data(
-                        self.args, progress=self._progress_from_worker,
+                        self.args, progress=progress,
                         skip_network=True, store_path=cache,
                     )
                 else:
-                    ctx = collect_data(self.args, progress=self._progress_from_worker)
+                    ctx = collect_data(self.args, progress=progress)
             except Exception as ex:
                 crash_log(f"Fetch failed: {type(ex).__name__}", ex)
                 ctx = dict(self.ctx or {})
@@ -6857,7 +6999,8 @@ class UsageApp:
                 ctx["banner"] = ctx["message"]
                 ctx.setdefault("made_at", datetime.now(timezone.utc))
                 log(ctx["message"])
-            self.root.after(0, lambda c=ctx, w=write_files, n=notify: self._refresh_done(c, write_files=w, notify=n))
+            self.root.after(0, lambda c=ctx, w=write_files, n=notify, s=snap_sig:
+                            self._refresh_done(c, write_files=w, notify=n, quiet=quiet, snap_sig=s))
 
         threading.Thread(target=work, daemon=True, name="grok-usage-fetch").start()
 
@@ -6867,7 +7010,15 @@ class UsageApp:
         # This is the fallback local incremental fetch when the collector is not used.
         self._start_fetch(write_files=False, notify=False, from_store=False)
 
-    def _refresh_done(self, ctx: dict, write_files: bool = False, notify: bool = True) -> None:
+    def _refresh_done(self, ctx: dict, write_files: bool = False, notify: bool = True,
+                      quiet: bool = False, snap_sig=None) -> None:
+        if snap_sig is not None:
+            # Remember what was loaded (even if a quiet reload failed, so a bad
+            # file is not retried every check; the next collector write retries).
+            self._snap_loaded_sig = snap_sig
+        if quiet:
+            self._refresh_quiet_done(ctx)
+            return
         try:
             self._set_progress("Drawing charts...", 3, 4)
             if write_files and ctx and ctx.get("ok"):
@@ -6905,6 +7056,37 @@ class UsageApp:
                 self.root.after(200, self._continue_test_refreshes)
             elif self._refresh_count == 1 and getattr(self.args, "screenshot", None):
                 self.root.after(700, lambda: self._do_screenshot(self.args.screenshot))
+
+    def _refresh_quiet_done(self, ctx: dict) -> None:
+        """Finish an auto-refresh: redraw in place, keep scroll; no progress bar, no Done.bat."""
+        try:
+            if ctx and ctx.get("ok"):
+                try:
+                    y = float(self.scroller.yview()[0])
+                except Exception:
+                    y = None
+                self.populate(ctx)
+                if y is not None:
+                    try:
+                        self.root.update_idletasks()
+                        self.scroller.yview_moveto(y)
+                    except Exception:
+                        pass
+                log("Auto-refresh: redrawn from the collector snapshot")
+            else:
+                log("Auto-refresh: reload failed; keeping the current view "
+                    + sanitize_log_text(str((ctx or {}).get("message") or ""))[:150])
+        except Exception as ex:
+            crash_log(f"Auto-refresh redraw failed: {type(ex).__name__}", ex)
+        finally:
+            self._fetching = False
+            try:
+                self.refresh_btn.configure(state="normal")
+            except Exception:
+                pass
+            self._update_age_label()
+            self._ensure_age_clock()
+            self._refresh_collector_panel()
 
     def _set_collector_busy(self, busy: bool, kind: str | None = None) -> None:
         """Busy: disable all collector buttons (badge shows Starting/Stopping). Idle: back to state-based buttons."""
@@ -7403,6 +7585,8 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--settings-file", help="Use this settings JSON instead of the per-user settings.json.")
     ap.add_argument("--test-collector-font", action="store_true",
                     help="Hidden check that the collector text uses the same font as its buttons, then exit.")
+    ap.add_argument("--test-autorefresh", action="store_true",
+                    help="No-window check of the auto-refresh rules and snapshot signature, then exit.")
     ap.add_argument("--test-window-settings", action="store_true",
                     help="Hidden window size save/restore self-test, then exit. Use with --settings-file.")
     return ap.parse_args()
@@ -7422,6 +7606,13 @@ def main() -> int:
         except Exception as ex:
             ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
         log("Collector font self-test: " + detail)
+        return 0 if ok else 1
+    if getattr(args, "test_autorefresh", False):
+        try:
+            ok, detail = self_test_autorefresh()
+        except Exception as ex:
+            ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
+        log("Auto-refresh self-test: " + detail)
         return 0 if ok else 1
     if args.test_window_settings:
         if not args.settings_file:
