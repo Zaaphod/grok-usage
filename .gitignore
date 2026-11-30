@@ -40,3 +40,18 @@ Thumbs.db
 *.swp
 .idea/
 .vscode/
+
+# Local backups, deploy staging and leftovers (the live app folder keeps these)
+backup/
+backups/
+github-upload/
+*.bak
+*.orig
+*.tmp
+
+# Keys and certificates
+*.key
+*.pem
+*.pfx
+*.p12
+.ssh/
