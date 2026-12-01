@@ -7078,6 +7078,13 @@ class UsageApp:
         # Manual only — nothing else calls this on a timer.
         # Never run the notify command on Refresh; that is once per launch (first load) or a fatal crash.
         # This is the fallback local incremental fetch when the collector is not used.
+        # When the collector snapshot is fresh, Refresh reloads it at once (the same
+        # data the collector just stored). Otherwise it does the incremental grok.com
+        # fetch into the local store, as before. --force-fetch always fetches.
+        if not getattr(self.args, "force_fetch", False) and snapshot_signature() is not None \
+                and snapshot_is_fresh(NAS_SNAPSHOT):
+            self._start_fetch(write_files=False, notify=False, from_store=True)
+            return
         self._start_fetch(write_files=False, notify=False, from_store=False)
 
     def _refresh_done(self, ctx: dict, write_files: bool = False, notify: bool = True,
