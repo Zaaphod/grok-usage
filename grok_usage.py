@@ -3170,6 +3170,32 @@ def legend_above(ax, handles, max_cols: int = 6) -> None:
     ax.set_title(ax.get_title(), pad=10 + 15 * rows)
 
 
+WEEK_Y_STEPS = (1, 2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 75, 100)
+WEEK_Y_HEADROOM = 1.15   # the tallest drawn item sits at most at ~87% of the plot height
+WEEK_LABEL_FRAC = 0.09   # room above a bar for its two-line value label, as a share of Y max
+
+
+def week_chart_ymax(drawn_max: float, label_base_max: float = 0.0) -> float:
+    """Y max for "This week's budget": the smallest nice step that fits.
+
+    drawn_max is the tallest thing drawn on the chart (a stacked day bar, the
+    Ideal line, the Adjusted line, a white per-day target tick). The result is
+    the smallest value in WEEK_Y_STEPS that is >= drawn_max * WEEK_Y_HEADROOM
+    and leaves room for the value label above the tallest bar
+    (label_base_max + WEEK_LABEL_FRAC * ymax). The scale is capped at 100%;
+    only if something drawn is above 100% does it grow past 100 (in steps of 10).
+    """
+    top = max(float(drawn_max or 0.0), 0.0)
+    base = max(float(label_base_max or 0.0), 0.0)
+    for step in WEEK_Y_STEPS:
+        if step >= top * WEEK_Y_HEADROOM and step >= base + WEEK_LABEL_FRAC * step:
+            return float(step)
+    if top <= 100.0:
+        return 100.0
+    ymax = 10.0 * -(-(max(top * WEEK_Y_HEADROOM, (base) / (1 - WEEK_LABEL_FRAC))) // 10)
+    return float(ymax)
+
+
 def chart_week_budget(model: dict):
     """This week's budget: one bar per 24h day starting at the reset time."""
     apply_dark_rc()
@@ -3210,6 +3236,8 @@ def chart_week_budget(model: dict):
             left = n - i
             day_targets.append(((100.0 - used_so_far) / left) if left else 0.0)
             used_so_far += (model["day_pct"][i] if i < len(model["day_pct"]) else 0.0)
+    drawn_max = 0.0       # tallest bar / tick actually drawn (for the Y scale)
+    label_base_max = 0.0  # highest value-label baseline
     for i in range(n):
         if current_i is not None and i > current_i:
             continue
@@ -3268,6 +3296,8 @@ def chart_week_budget(model: dict):
                 label += "\n" + "  ".join(extra)
             ax.text(i, max(y, total, target) + 0.6, label, ha="center", va="bottom",
                     fontsize=7, color=FG, zorder=5)
+            label_base_max = max(label_base_max, max(y, total, target) + 0.6)
+        drawn_max = max(drawn_max, y, total, target)
 
     ax.axhline(ideal, color=WEEK_IDEAL, linestyle="--", linewidth=1.4, zorder=6)
     # Adjusted applies from today through the remaining future days only.
@@ -3286,7 +3316,11 @@ def chart_week_budget(model: dict):
         cum = f"{model['cumulative'][i]:.1f}%"
         xticks.append(f"{b['label']}\n{cum}")
     ax.set_xticklabels(xticks, fontsize=8)
-    ax.set_ylim(0, max([ideal, model["adjusted"], max(day_targets or [0]), max(model["day_pct"] or [0]) + 4, 20]))
+    # Auto-scale to what is drawn: bars, white ticks (past days and today),
+    # Ideal and Adjusted. Future days' day_targets are not drawn (the last day's
+    # can be 100%), so they no longer force a 0-100 axis.
+    drawn_max = max(drawn_max, ideal, (model["adjusted"] or 0.0) if model["days_left"] else 0.0)
+    ax.set_ylim(0, week_chart_ymax(drawn_max, label_base_max))
     ax.set_xlim(-0.6, n - 0.4)
     ax.grid(True, axis="y", alpha=0.35)
     handles = [
