@@ -5431,31 +5431,72 @@ def self_test_autorefresh() -> tuple[bool, str]:
                   f"reloads after {AUTO_REFRESH_SETTLE_SEC}s settle")
 
 
-def copy_nas_snapshot_to_cache() -> Path | None:
-    """Copy the published snapshot off the share, then open the local copy.
+def _snapshot_cache_files() -> list:
+    """Local snapshot copies (usage-from-nas*.sqlite), newest first. No -wal/-shm/.tmp."""
+    base = NAS_CACHE_DB
+    try:
+        files = [p for p in base.parent.glob(f"{base.stem}*{base.suffix}") if p.name.endswith(base.suffix)]
+        return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+    except OSError:
+        return []
 
-    Returns the local cache path, or None if the share snapshot is missing.
+
+def _cleanup_snapshot_caches(keep: Path) -> None:
+    """Best effort: delete older local copies (and their -wal/-shm). A file still open is skipped."""
+    base = NAS_CACHE_DB
+    try:
+        for p in base.parent.glob(f"{base.stem}*"):
+            if p.name.startswith(keep.name):
+                continue
+            try:
+                p.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def copy_nas_snapshot_to_cache(allow_stale: bool = True) -> Path | None:
+    """Copy the published snapshot off the share to a NEW local file, then open that copy.
+
+    Each copy gets its own file name (usage-from-nas-<time>.sqlite), so nothing
+    has to overwrite a file that might still be open, and an old -wal file can
+    never be applied to a new copy. Older copies are deleted best effort.
+    Returns the new local path. If the copy fails: with allow_stale (startup)
+    the newest older copy is returned and the "Last refreshed" age shows how old
+    it is; without it (auto-refresh) None is returned and the window keeps its
+    current view.
     """
     src = NAS_SNAPSHOT
-    if not src or not str(src) or not src.exists():
+    try:
+        if not src or not str(src) or str(src) == "." or not src.is_file():
+            return None
+    except OSError:
         return None
     STATE_DIR.mkdir(parents=True, exist_ok=True)
-    dest = NAS_CACHE_DB
-    tmp = dest.with_suffix(".sqlite.tmp")
+    base = NAS_CACHE_DB
     last_err = None
     for _attempt in range(3):
+        dest = base.with_name(f"{base.stem}-{time.time_ns()}{base.suffix}")
+        tmp = dest.with_name(dest.name + ".tmp")
         try:
-            if tmp.exists():
-                tmp.unlink()
             shutil.copy2(src, tmp)
-            tmp.replace(dest)
+            os.replace(tmp, dest)
             log(f"  copied collector snapshot to {dest} ({dest.stat().st_size} bytes)")
+            _cleanup_snapshot_caches(dest)
             return dest
         except OSError as ex:
             last_err = type(ex).__name__
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
             time.sleep(0.4)
     log(f"  could not copy collector snapshot ({last_err})")
-    return dest if dest.exists() else None
+    if not allow_stale:
+        return None
+    older = _snapshot_cache_files()
+    return older[0] if older else None
 
 
 def load_json_file(path: Path) -> dict:
@@ -7003,7 +7044,7 @@ class UsageApp:
                     cache = copy_nas_snapshot_to_cache()
                     use_store = cache is not None
                 elif use_store:
-                    cache = copy_nas_snapshot_to_cache()
+                    cache = copy_nas_snapshot_to_cache(allow_stale=not quiet)
                     if cache is None:
                         use_store = False
                         if quiet:
