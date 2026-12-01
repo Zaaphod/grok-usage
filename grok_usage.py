@@ -1615,11 +1615,35 @@ def current_store_path() -> Path:
     return _store_path_override or STORE_PATH
 
 
+class _ClosingConnection(sqlite3.Connection):
+    """sqlite3 connection whose `with` block commits (or rolls back) AND closes.
+
+    A plain sqlite3 `with conn:` only commits; the file stays open until the
+    object is garbage-collected. On Windows an open handle blocks replacing or
+    deleting the file, so a leaked handle on the snapshot copy made every later
+    copy fail and the window kept reloading old data. Closing here means no
+    store handle outlives its `with open_store() as conn:` block.
+    """
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            try:
+                self.close()
+            except Exception:
+                pass
+
+
 def open_store() -> sqlite3.Connection:
-    """Permanent local history (or a collector snapshot copy). No secrets."""
+    """Permanent local history (or a collector snapshot copy). No secrets.
+
+    Always use as `with open_store() as conn:`; the connection is closed when
+    the block ends (see _ClosingConnection).
+    """
     path = current_store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(path), timeout=60)
+    conn = sqlite3.connect(str(path), timeout=60, factory=_ClosingConnection)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
