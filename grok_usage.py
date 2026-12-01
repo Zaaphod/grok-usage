@@ -4724,11 +4724,14 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
     status_payload = status_why = status_kind = None
     daily_payload = daily_why = daily_kind = None
 
+    snap_fetched_at = None  # when the collector last fetched grok.com (snapshot loads only)
     if skip_network:
         _report(progress, "Loading collector snapshot...")
         try:
             with open_store() as conn:
                 live = load_latest_weekly_snapshot(conn)
+                row = conn.execute("SELECT fetched_at FROM weekly_snapshots ORDER BY id DESC LIMIT 1").fetchone()
+                snap_fetched_at = _parse_ts(row[0]) if row and row[0] else None
                 live_tokens, live_included, live_cost = load_daily_points(conn, start, today)
                 api_tokens, api_cost = load_api_days(conn, start, today)
             live_daily_ok = bool(live_tokens or live_cost)
@@ -5137,7 +5140,9 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
         "tokens_per_day": tokens_per_day, "dollars_per_day": dollars_per_day,
         "token_efficiency": token_efficiency, "cache_stats": cache_stats, "ondemand_dollars": ondemand_dollars,
         "wstart": wstart, "wend": wend, "wnote": wnote, "week": week_model,
-        "made_at": now, "live_daily_ok": live_daily_ok, "timings": timings,
+        # For a snapshot load, "Last refreshed" / "as of" is the time the collector
+        # fetched the data, not the time the window reloaded it, so old data looks old.
+        "made_at": snap_fetched_at or now, "live_daily_ok": live_daily_ok, "timings": timings,
     }
     if timings:
         log("  timings: " + ", ".join(f"{k} {v:.2f}s" for k, v in timings.items()))
