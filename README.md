@@ -14,7 +14,7 @@ A desktop dashboard and a portable background collector for your xAI / grok.com 
 - Collector Start / Stop / Run now / Update cookie over SSH when you configure a host (the cookie is never logged).
 - Collector status badge in the window (Running, scheduled, last success).
 - Daily end-of-day goal on the adjusted pace: what is left of the week at the start of today, spread evenly over the days left (including today). The goal is (week % used before today) + (100 − that) ÷ days left. The "End today at ≤ X%" line, the marker on the weekly included usage bar, today's white tick on the week chart, and today's green or red bar color all use that one number.
-- Auto-refresh when new data arrives: about every 45 seconds the window checks the collector snapshot file's time and size (a file check only, with no network and no Grok usage). When it changes and stays the same for 5 seconds, the window redraws in place. It shows no popup, takes no focus, and keeps the window size and scroll position. Refresh still does a manual fetch.
+- Auto-refresh when new data arrives: about every 45 seconds the window checks the collector snapshot file's time and size (a file check only, with no network and no Grok usage). When it changes and stays the same for 5 seconds, the window redraws in place. It shows no popup, takes no focus, and keeps the window size and scroll position. Refresh reloads the collector snapshot right away when it is under 20 minutes old, and otherwise fetches from grok.com. "Last refreshed" shows when the collector fetched the data, so old data never looks current.
 - Optional notify hook after the first load or a crash (a command you set in config; nothing is called if it is unset).
 - Export-CSV fallback if the live session is missing.
 
