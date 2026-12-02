@@ -2905,6 +2905,7 @@ WEEK_TARGET_BAR = "#3a5c94"  # translucent navy fill for today + remaining days
 WEEK_TARGET_EDGE = "#4a70a8"
 WEEK_IDEAL = "#f0a04a"
 WEEK_ADJUSTED = "#4ea3f0"
+WEEK_ENDED_NOW = "#8ee89a"  # light green: remaining-days target if today ended now
 WEEK_TODAY_EDGE = "#f5d76e"
 # grok.com "Weekly included usage" card (sampled from the site card)
 WEEK_CARD_BG = "#282726"
@@ -3823,6 +3824,14 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
     # bar color, the white tick and the "End today" header all use it.
     today_target = day_targets[current_i] if current_i is not None else 0.0
     left_today = today_target - today_pct
+    # If today ended right now: leftover weekly budget (including today's
+    # partial usage) spread over the day-slots after today only. Hidden when
+    # there is no current day, no future days, or the chart is in tokens.
+    future_days = (n - current_i - 1) if current_i is not None else 0
+    if unit == "tokens" or not future_days:
+        if_ended_now = None
+    else:
+        if_ended_now = (100.0 - (used_before + today_pct)) / future_days
     today_end = buckets[current_i]["end"] if current_i is not None else None
     today_start = buckets[current_i]["start"] if current_i is not None else None
     time_left = (today_end - now).total_seconds() if today_end else 0
@@ -3840,6 +3849,8 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         "today_target": today_target,
         "used_before": used_before,
         "days_left": days_left,
+        "future_days": future_days,
+        "if_ended_now": if_ended_now,
         "estimated": estimated,
         "weight_name": weight_name,
         "week_pct": week_pct,
@@ -3857,6 +3868,36 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         "y_unit": unit,
         "week_complete": bool(week_complete),
     }
+
+
+
+def week_tank_caption(model: dict) -> str:
+    """One or two sentences for the week-chart note about navy tank bars."""
+    adj = float(model.get("adjusted") or 0.0)
+    ended = model.get("if_ended_now")
+    text = f"Today has a translucent navy bar at today's Adjusted target ({adj:.1f}%)."
+    if ended is None:
+        return text + " Remaining days, when shown, use a navy bar at that same Adjusted target."
+    return (
+        text
+        + " Remaining days stay at that height while today is under, and drop to the "
+        + f"light green If today ended now line ({ended:.1f}%) when today is over. "
+        + "That line is the leftover weekly budget, counting today's usage so far, "
+        + "spread over the days after today."
+    )
+
+
+def future_tank_height(adjusted: float, if_ended_now) -> float:
+    """Navy bar height for days after today.
+
+    Stays at the Adjusted target while today is under (the green line sits
+    above the tanks). Drops to the If today ended now value when today is
+    over, because that leftover cannot be unspent. Never goes below zero.
+    """
+    adj = float(adjusted or 0.0)
+    if if_ended_now is not None and float(if_ended_now) < adj:
+        return max(float(if_ended_now), 0.0)
+    return adj
 
 
 def fig_to_png(fig) -> bytes:
@@ -3893,7 +3934,8 @@ def week_chart_ymax(drawn_max: float, label_base_max: float = 0.0) -> float:
     """Y max for "This week's budget": the smallest nice step that fits.
 
     drawn_max is the tallest thing drawn on the chart (a stacked day bar, the
-    Ideal line, the Adjusted line, a white per-day target tick). The result is
+    Ideal line, the Adjusted line, the If today ended now line, a white
+    per-day target tick). The result is
     the smallest value in WEEK_Y_STEPS that is >= drawn_max * WEEK_Y_HEADROOM
     and leaves room for the value label above the tallest bar
     (label_base_max + WEEK_LABEL_FRAC * ymax). The scale is capped at 100%;
@@ -3949,15 +3991,21 @@ def chart_week_budget(model: dict):
     if current_i is not None:
         ax.axvspan(current_i - 0.5, current_i + 0.5, color="#2a2a18", zorder=0)
 
-    # Today and all remaining days: a translucent navy bar at the current
-    # Adjusted target height (the same value as the blue Adjusted line).
-    # Drawn first so today's actual usage stacks on top; future days show
-    # only this bar. Past days have no target bar.
+    # Today and remaining days: a translucent navy "tank" bar. Today stays
+    # at the Adjusted target. Future days stay at Adjusted while today is
+    # under that target, and drop to the If today ended now value when
+    # today is over (that leftover cannot be unspent). Past days have none.
     adj = model["adjusted"] or ideal
+    ended = model.get("if_ended_now")
     if current_i is not None and not token_mode:
         for i in range(current_i, n):
-            ax.bar(i, adj, width=width, color=WEEK_TARGET_BAR, alpha=0.45,
-                   edgecolor=WEEK_TARGET_EDGE, linewidth=0.8, zorder=2)
+            if i > current_i:
+                height = future_tank_height(adj, ended)
+            else:
+                height = adj
+            if height > 0:
+                ax.bar(i, height, width=width, color=WEEK_TARGET_BAR, alpha=0.45,
+                       edgecolor=WEEK_TARGET_EDGE, linewidth=0.8, zorder=2)
 
     # Used / current days: the WHOLE bar is green if the day stayed at or
     # under its own adjusted target, or red if it went over. Exactly two
@@ -4060,6 +4108,12 @@ def chart_week_budget(model: dict):
                     color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5, zorder=6, solid_capstyle="butt")
         elif model["days_left"]:
             ax.axhline(model["adjusted"], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5, zorder=6)
+        # Light green line across future days only (the day after today
+        # through week end). Hidden when if_ended_now is None.
+        if ended is not None and current_i is not None:
+            ax.plot([current_i + 0.5, n - 0.5], [ended, ended],
+                    color=WEEK_ENDED_NOW, linestyle="-", linewidth=1.5,
+                    zorder=6, solid_capstyle="butt")
 
     default_title = "This week's tokens" if token_mode else "This week's budget"
     ax.set_ylabel("Tokens" if token_mode else "% of weekly limit")
@@ -4074,13 +4128,15 @@ def chart_week_budget(model: dict):
         xticks.append(f"{b['label']}\n{cum}")
     ax.set_xticklabels(xticks, fontsize=8)
     # Auto-scale to what is drawn: bars, white ticks (past days and today),
-    # Ideal and Adjusted. Future days' day_targets are not drawn (the last day's
-    # can be 100%), so they no longer force a 0-100 axis.
+    # Ideal, Adjusted, and the If today ended now line. Future days'
+    # day_targets are not drawn (the last day's can be 100%), so they no
+    # longer force a 0-100 axis.
     if token_mode:
         drawn_max = max(drawn_max, ideal or 0.0)
         ymax = week_chart_token_ymax(drawn_max, label_base_max)
     else:
-        drawn_max = max(drawn_max, ideal, (model["adjusted"] or 0.0) if model["days_left"] else 0.0)
+        ended_h = ended if (ended is not None and ended > 0) else 0.0
+        drawn_max = max(drawn_max, ideal, (model["adjusted"] or 0.0) if model["days_left"] else 0.0, ended_h)
         ymax = week_chart_ymax(drawn_max, label_base_max)
     ax.set_ylim(0, ymax)
     # Reposition bar labels with a small gap now that Y max is known.
@@ -4126,6 +4182,9 @@ def chart_week_budget(model: dict):
         if model["days_left"]:
             handles.append(Line2D([0], [0], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5,
                                   label=f"Adjusted  {model['adjusted']:.1f}%"))
+        if ended is not None:
+            handles.append(Line2D([0], [0], color=WEEK_ENDED_NOW, linestyle="-", linewidth=1.5,
+                                  label=f"If today ended now  {ended:.1f}%"))
     legend_above(ax, handles)
     fig.tight_layout()
     return fig
@@ -4924,7 +4983,7 @@ def build_html(ctx: dict) -> str:
                "(billing events were not available). Hatched bars are estimated. A whole bar is green if that day's total is at or under its own adjusted target, "
                "or red if it went over (each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used at the start of that day) "
                "divided by the days left including that day. A short tick on the bar marks that target. "
-               f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
+               f"{week_tank_caption(model)} "
                "Days run from the live reset time to the same time the next day. "
                "The cumulative % under each day is the week total at the end of that day.</p>")
     else:
@@ -4933,7 +4992,7 @@ def build_html(ctx: dict) -> str:
                f"{e(model.get('weight_name') or 'event weight')}. Solid bars = exact. A whole bar is green if that day's total is at or under its own adjusted target, "
                "or red if it went over (each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used at the start of that day) "
                "divided by the days left including that day. A short tick on the bar marks that target. "
-               f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
+               f"{week_tank_caption(model)} "
                "The cumulative % under each day is the week total at the end of that day.</p>")
     return f"""<!doctype html><html><head><meta charset=utf-8><title>Grok usage</title>
 <style>
@@ -8008,7 +8067,7 @@ class UsageApp:
                     "A whole bar is green if that day's total is at or under its own adjusted target, or red if it went over "
                     "(each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used "
                     "at the start of that day) divided by the days left including that day. A short tick on the bar marks that target. "
-                    f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
+                    f"{week_tank_caption(model)} "
                     "The number under each day is the week total at the end of that day. "
                     "Days run from the live reset time to the same time the next day."
                 )
@@ -8022,7 +8081,7 @@ class UsageApp:
                     "Solid bars = exact. A whole bar is green if that day's total is at or under its own adjusted target, or red if it went over "
                     "(each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used "
                     "at the start of that day) divided by the days left including that day. A short tick on the bar marks that target. "
-                    f"Today and remaining days have a translucent navy bar at today's Adjusted target ({model.get('adjusted', 0):.1f}%). "
+                    f"{week_tank_caption(model)} "
                     "The number under each day is the week total at the end of that day."
                 )
             )
