@@ -3106,13 +3106,252 @@ def compute_model_breakdown(event_rows, wstart: datetime, wend: datetime, week_t
     }
 
 
+
+WEEK_CARD_TEAL_EST = "#7ed9cc"      # lighter Build fill for estimated bars
+WEEK_CARD_ORANGE_EST = "#fdc070"    # lighter Bot fill for estimated bars
+WEEK_CARD_TEAL_HATCH = "#2a8f82"
+WEEK_CARD_ORANGE_HATCH = "#c27820"
+
+
+def _hatch_segments(x1, y1, x2, y2, spacing: int = 4) -> list[tuple[float, float, float, float]]:
+    """45-degree hatch line segments clipped to the rectangle [x1,y1,x2,y2]."""
+    if x2 <= x1 or y2 <= y1:
+        return []
+    lines: list[tuple[float, float, float, float]] = []
+    k0 = int(x1 + y1)
+    k1 = int(x2 + y2) + spacing
+    for k in range(k0, k1, max(int(spacing), 2)):
+        xa = max(x1, k - y2)
+        xb = min(x2, k - y1)
+        if xb > xa + 0.5:
+            lines.append((xa, k - xa, xb, k - xb))
+    return lines
+
+
+def _wrap_card_text(text, font, max_w, text_w) -> list[str]:
+    words = (text or "").split()
+    lines: list[str] = []
+    cur = ""
+    for word in words:
+        trial = word if not cur else cur + " " + word
+        if cur and text_w(trial, font) > max_w:
+            lines.append(cur)
+            cur = word
+        else:
+            cur = trial
+    if cur:
+        lines.append(cur)
+    return lines or [""]
+
+
+def build_included_estimate_calibration(ctx: dict | None, views: dict | None) -> dict:
+    """Pooled $/token and %/token rates from weeks that have official included usage.
+
+    Read-only: never writes the store, and never copies estimates into live or
+    weekly_snapshots. Rates are pooled (sum of official $ / sum of tokens) across
+    those weeks, separately for Grok Build and Grok Bot (and any other product
+    that has both official included $ and tokens).
+    """
+    samples: list[dict] = []
+    ctx = ctx or {}
+    live = ctx.get("live") or {}
+    if live.get("pct") is not None and live.get("budget_cents"):
+        samples.append({
+            "label": ctx.get("week_label") or week_range_label(
+                ctx.get("wstart") or datetime.now(timezone.utc),
+                ctx.get("wend") or datetime.now(timezone.utc),
+                is_current=True,
+            ),
+            "wstart": ctx.get("wstart"),
+            "live": live,
+            "token_stats": ctx.get("token_stats") or {},
+        })
+    for view in (views or {}).values():
+        if not view or not view.get("has_official_pct"):
+            continue
+        vlive = view.get("live") or {}
+        if vlive.get("pct") is None or not vlive.get("budget_cents"):
+            continue
+        samples.append({
+            "label": view.get("week_label") or week_range_label(
+                view.get("wstart"), view.get("wend"),
+            ),
+            "wstart": view.get("wstart"),
+            "live": vlive,
+            "token_stats": view.get("token_stats") or {},
+        })
+
+    def _sort_key(s):
+        st = s.get("wstart")
+        if isinstance(st, datetime):
+            return st.timestamp()
+        return 0.0
+
+    samples.sort(key=_sort_key)
+    totals: dict[str, dict] = {}
+    budget_cents = 0.0
+    labels: list[str] = []
+    for sample in samples:
+        slive = sample["live"]
+        bud = float(slive.get("budget_cents") or 0)
+        by = dict(slive.get("by_product_cents") or {})
+        if not bud:
+            continue
+        budget_cents = bud
+        rated = False
+        ts = sample.get("token_stats") or {}
+        products = list(BUDGET_STACK)
+        for p in by:
+            if p not in products:
+                products.append(p)
+        for product in products:
+            tokens = _week_tokens_for_product(ts, product)
+            cents = float(by.get(product) or 0)
+            core = product in ("grok-build", "grok-bot")
+            if tokens <= 0 or cents <= 0:
+                continue
+            if (not core) and tokens < 10_000:
+                continue
+            rec = totals.setdefault(product, {"tokens": 0.0, "cents": 0.0})
+            rec["tokens"] += tokens
+            rec["cents"] += cents
+            rated = True
+        if rated and sample["label"] not in labels:
+            labels.append(sample["label"])
+
+    rates: dict[str, dict] = {}
+    if budget_cents > 0:
+        for product, rec in totals.items():
+            tok, cents = rec["tokens"], rec["cents"]
+            if tok <= 0 or cents <= 0:
+                continue
+            dollars = cents_to_dollars(cents)
+            rates[product] = {
+                "tokens": tok,
+                "cents": cents,
+                "dollars": dollars,
+                "cents_per_token": cents / tok,
+                "dollars_per_token": dollars / tok,
+                "pct_per_token": (100.0 * cents / budget_cents) / tok,
+            }
+    return {
+        "rates": rates,
+        "budget_cents": budget_cents,
+        "week_labels": labels,
+    }
+
+
+def estimate_included_usage(token_stats, calibration) -> dict | None:
+    """Apply calibration rates to one week's stored tokens. Not official; do not store."""
+    cal = calibration or {}
+    rates = cal.get("rates") or {}
+    budget_cents = float(cal.get("budget_cents") or 0)
+    if not rates or budget_cents <= 0:
+        return None
+    ts = token_stats or {}
+    by = dict(ts.get("by_product") or {})
+    if not by:
+        if ts.get("build"):
+            by["grok-build"] = float(ts.get("build") or 0)
+        if ts.get("bot"):
+            by["grok-bot"] = float(ts.get("bot") or 0)
+    if not any(float(v or 0) > 0 for v in by.values()):
+        return None
+    est_cents = 0.0
+    build_cents = 0.0
+    bot_cents = 0.0
+    unrated: list[str] = []
+    for product, tok in by.items():
+        tok = float(tok or 0)
+        if tok <= 0:
+            continue
+        rec = rates.get(product)
+        if not rec:
+            unrated.append(product)
+            continue
+        cents = tok * float(rec["cents_per_token"])
+        est_cents += cents
+        if product == "grok-build":
+            build_cents += cents
+        elif product == "grok-bot":
+            bot_cents += cents
+    if est_cents <= 0:
+        return None
+    used_pct = 100.0 * est_cents / budget_cents
+    build_pct = 100.0 * build_cents / budget_cents
+    bot_pct = 100.0 * bot_cents / budget_cents
+    used_d = cents_to_dollars(est_cents)
+    budget_d = cents_to_dollars(budget_cents)
+    labels = list(cal.get("week_labels") or [])
+    if len(labels) == 0:
+        weeks_text = "the official weeks"
+    elif len(labels) == 1:
+        weeks_text = labels[0]
+    elif len(labels) == 2:
+        weeks_text = f"{labels[0]} and {labels[1]}"
+    else:
+        weeks_text = ", ".join(labels[:-1]) + f", and {labels[-1]}"
+    named = []
+    for p in ("grok-build", "grok-bot"):
+        if p in rates:
+            named.append(display_name(p))
+    for p in rates:
+        if p not in ("grok-build", "grok-bot"):
+            named.append(display_name(p))
+    if len(named) == 0:
+        names = "per-product"
+    elif len(named) == 1:
+        names = named[0]
+    elif len(named) == 2:
+        names = f"{named[0]} and {named[1]}"
+    else:
+        names = ", ".join(named[:-1]) + f", and {named[-1]}"
+    note = (
+        f"Estimated from tokens using {names} dollars- and percent-per-token rates, "
+        f"pooled from official weeks {weeks_text}. "
+        f"Not official, and not stored as official data."
+    )
+    if unrated:
+        left = ", ".join(display_name(p) for p in unrated)
+        note += (
+            f" Tokens from {left} were left out "
+            f"(no official included-dollar rate in the calibration weeks)."
+        )
+    return {
+        "estimated": True,
+        "used_pct": used_pct,
+        "build_pct": build_pct,
+        "bot_pct": bot_pct,
+        "estimate_label": "Estimated from tokens",
+        "estimate_pct_label": f"est. {used_pct:.1f}% used",
+        "dollar_label": f"est. {fmt_dollars(used_d)} of {fmt_dollars(budget_d)}",
+        "build_label": f"Grok Build est. {build_pct:.1f}%",
+        "bot_label": f"Grok Bot est. {bot_pct:.1f}%",
+        "estimate_note": note,
+    }
+
+
+def week_included_card_from_ctx(ctx: dict | None, live=None, model=None) -> dict:
+    """Weekly included usage card for a collect_data / history view ctx."""
+    ctx = ctx or {}
+    return week_included_card(
+        live if live is not None else ctx.get("live"),
+        model if model is not None else ctx.get("week"),
+        wend=ctx.get("wend"),
+        token_stats=ctx.get("token_stats"),
+        calibration=ctx.get("included_estimate_cal"),
+    )
+
+
 def week_included_card(live: dict | None, model: dict | None = None,
-                       wend=None) -> dict:
+                       wend=None, token_stats=None, calibration=None) -> dict:
     """Numbers for the grok.com-style Weekly included usage card.
 
     Always returns a card. When official weekly percent and dollars were not
     stored for the selected week, recorded is False and labels say
-    "not recorded" instead of inventing figures from another week.
+    "not recorded". If a token estimate can be formed from official-week
+    rates, the card also carries a clearly labeled estimate (never stored
+    as official data).
     """
     live = live or {}
     model = model or {}
@@ -3140,8 +3379,9 @@ def week_included_card(live: dict | None, model: dict | None = None,
             resets_label = f"Week ended {_ended_label(wt)}"
 
     if not recorded:
-        return {
+        card = {
             "recorded": False,
+            "estimated": False,
             "used_pct": None,
             "used_pct_label": "not recorded",
             "used_sub": "Official weekly percent and dollars were not recorded for this week.",
@@ -3151,7 +3391,14 @@ def week_included_card(live: dict | None, model: dict | None = None,
             "bot_label": "Grok Bot not recorded",
             "resets_label": resets_label,
             "dollar_label": "not recorded",
+            "estimate_label": "",
+            "estimate_pct_label": "",
+            "estimate_note": "",
         }
+        est = estimate_included_usage(token_stats, calibration)
+        if est:
+            card.update(est)
+        return card
     used_pct = float(used_pct or 0)
     used_cents = float(live.get("used_cents") or 0)
     by = live.get("by_product_cents") or {}
@@ -3159,6 +3406,7 @@ def week_included_card(live: dict | None, model: dict | None = None,
     bot_pct = 100.0 * float(by.get("grok-bot") or 0) / budget
     return {
         "recorded": True,
+        "estimated": False,
         "used_pct": used_pct,
         "used_pct_label": f"{used_pct:.1f}% used",
         "used_sub": "",
@@ -3168,6 +3416,9 @@ def week_included_card(live: dict | None, model: dict | None = None,
         "bot_label": f"Grok Bot {bot_pct:.0f}%",
         "resets_label": resets_label,
         "dollar_label": f"{fmt_dollars(cents_to_dollars(used_cents))} of {fmt_dollars(cents_to_dollars(budget))}",
+        "estimate_label": "",
+        "estimate_pct_label": "",
+        "estimate_note": "",
     }
 
 
@@ -3176,24 +3427,41 @@ def render_week_included_card(card: dict | None, width: int = 1100) -> bytes:
     from PIL import Image, ImageDraw
     card = card or week_included_card({}, {})
     recorded = card.get("recorded", True)
-    h = 200 if not recorded else 180
-    w = max(int(width), 400)
-    im = Image.new("RGB", (w, h), BG)
-    d = ImageDraw.Draw(im)
+    estimated = bool(card.get("estimated")) and not recorded
     font_title = _summary_font(16, True) or _summary_font(16)
     font_big = _summary_font(36, True) or _summary_font(36)
     font_used = _summary_font(24)
     font_leg = _summary_font(16)
     font_note = _summary_font(13) or font_leg
 
-    def text_w(text, font):
+    # Probe text widths with a throwaway image so the card height can include a wrapped note.
+    probe = Image.new("RGB", (10, 10), BG)
+    pd = ImageDraw.Draw(probe)
+
+    def text_w(text, font, draw=pd):
         if font is None:
             return 8 * len(text or "")
         try:
-            return int(d.textlength(text, font=font))
+            return int(draw.textlength(text or "", font=font))
         except Exception:
-            box = d.textbbox((0, 0), text or "", font=font)
+            box = draw.textbbox((0, 0), text or "", font=font)
             return box[2] - box[0]
+
+    w = max(int(width), 400)
+    note_lines: list[str] = []
+    if estimated and card.get("estimate_note"):
+        note_lines = _wrap_card_text(card["estimate_note"], font_note, w - 48, text_w)
+    if estimated:
+        h = 232 + 16 * len(note_lines)
+    elif not recorded:
+        h = 200
+    else:
+        h = 180
+    im = Image.new("RGB", (w, h), BG)
+    d = ImageDraw.Draw(im)
+
+    def text_w_d(text, font):
+        return text_w(text, font, draw=d)
 
     x0, y0, x1, y1 = 0, 0, w, h
     d.rounded_rectangle([x0, y0, x1 - 1, y1 - 1], radius=14, fill=WEEK_CARD_BG)
@@ -3201,40 +3469,66 @@ def render_week_included_card(card: dict | None, width: int = 1100) -> bytes:
     if not recorded:
         d.text((x0 + 20, y0 + 44), "not recorded", fill=WEEK_CARD_BIG, font=font_big)
         d.text(
-            (x0 + 20, y0 + 92),
+            (x0 + 20, y0 + (92 if not estimated else 78)),
             card.get("used_sub") or "Official weekly percent and dollars were not recorded for this week.",
             fill=WEEK_CARD_USED, font=font_note,
         )
-        bar_y = y0 + 120
+        if estimated:
+            est_l = card.get("estimate_label") or "Estimated from tokens"
+            d.text((x0 + 20, y0 + 96), est_l, fill=WEEK_CARD_BIG, font=font_leg)
+            pct_l = card.get("estimate_pct_label") or ""
+            d.text((x0 + 20 + text_w_d(est_l, font_leg) + 12, y0 + 94), pct_l,
+                   fill=WEEK_CARD_BIG, font=font_used)
+            if card.get("dollar_label"):
+                d.text((x0 + 20, y0 + 118), card["dollar_label"], fill=WEEK_CARD_USED, font=font_note)
+            bar_y = y0 + 140
+        else:
+            bar_y = y0 + 120
     else:
         num, _, rest = (card.get("used_pct_label") or "0% used").partition(" ")
         d.text((x0 + 20, y0 + 44), num, fill=WEEK_CARD_BIG, font=font_big)
-        d.text((x0 + 20 + text_w(num, font_big) + 8, y0 + 56), rest or "used", fill=WEEK_CARD_USED, font=font_used)
+        d.text((x0 + 20 + text_w_d(num, font_big) + 8, y0 + 56), rest or "used", fill=WEEK_CARD_USED, font=font_used)
         if card.get("dollar_label"):
             d.text((x0 + 20, y0 + 88), card["dollar_label"], fill=WEEK_CARD_USED, font=font_note)
         bar_y = y0 + 114
     bar_x0, bar_x1 = x0 + 20, x1 - 20
     bar_w = bar_x1 - bar_x0
     d.rounded_rectangle([bar_x0, bar_y, bar_x1, bar_y + 6], radius=3, fill=WEEK_CARD_REMAIN)
-    if recorded:
+    show_bar = recorded or estimated
+    if show_bar:
         bx = bar_x0
         bw = bar_w * max(card.get("build_pct") or 0, 0) / 100.0
         ow = bar_w * max(card.get("bot_pct") or 0, 0) / 100.0
+        segs = []
         if bw > 0:
-            d.rectangle([bx, bar_y, bx + bw, bar_y + 6], fill=WEEK_CARD_TEAL)
+            segs.append((bx, bx + bw, WEEK_CARD_TEAL_EST if estimated else WEEK_CARD_TEAL,
+                         WEEK_CARD_TEAL_HATCH if estimated else None))
             bx += bw
         if ow > 0:
-            d.rectangle([bx, bar_y, bx + ow, bar_y + 6], fill=WEEK_CARD_ORANGE)
+            segs.append((bx, bx + ow, WEEK_CARD_ORANGE_EST if estimated else WEEK_CARD_ORANGE,
+                         WEEK_CARD_ORANGE_HATCH if estimated else None))
+        for xa, xb, fill, hatch in segs:
+            d.rectangle([xa, bar_y, xb, bar_y + 6], fill=fill)
+            if hatch:
+                for x1s, y1s, x2s, y2s in _hatch_segments(xa, bar_y, xb, bar_y + 6, spacing=4):
+                    d.line([(x1s, y1s), (x2s, y2s)], fill=hatch, width=1)
     foot = bar_y + 20
     lx = x0 + 20
-    for color, label in ((WEEK_CARD_TEAL, card.get("build_label") or ""),
-                         (WEEK_CARD_ORANGE, card.get("bot_label") or "")):
+    build_color = WEEK_CARD_TEAL_EST if estimated else WEEK_CARD_TEAL
+    bot_color = WEEK_CARD_ORANGE_EST if estimated else WEEK_CARD_ORANGE
+    for color, label in ((build_color, card.get("build_label") or ""),
+                         (bot_color, card.get("bot_label") or "")):
         d.ellipse([lx, foot + 5, lx + 8, foot + 13], fill=color)
         d.text((lx + 14, foot), label, fill=WEEK_CARD_LEGEND, font=font_leg)
-        lx += 14 + text_w(label, font_leg) + 22
+        lx += 14 + text_w_d(label, font_leg) + 22
     if card.get("resets_label"):
-        rw = text_w(card["resets_label"], font_leg)
+        rw = text_w_d(card["resets_label"], font_leg)
         d.text((x1 - 20 - rw, foot), card["resets_label"], fill=WEEK_CARD_RESETS, font=font_leg)
+    if estimated and note_lines:
+        ny = foot + 22
+        for line in note_lines:
+            d.text((x0 + 20, ny), line, fill=WEEK_CARD_USED, font=font_note)
+            ny += 16
     buf = io.BytesIO()
     im.save(buf, format="PNG")
     return buf.getvalue()
@@ -4525,18 +4819,26 @@ def build_html(ctx: dict) -> str:
             f"<div><h3>Time left in today's 24h</h3><b>{e(human_delta(model.get('time_left_s') or 0))}</b>"
             + f"<s>until {e(et(model['today_end'])) if model.get('today_end') else ''}</s></div>",
         ]) + "</div>"
-        card = week_included_card(live, model, wend=ctx.get("wend"))
+        card = week_included_card_from_ctx(ctx, live, model)
         if card.get("recorded"):
             big = f"{e(card['used_pct_label'].split(' ',1)[0])} <span>used</span>"
             if card.get("dollar_label"):
                 big += f"<div class=wc-sub>{e(card['dollar_label'])}</div>"
         else:
             big = f"{e(card['used_pct_label'])}<div class=wc-sub>{e(card.get('used_sub') or '')}</div>"
+            if card.get("estimated"):
+                big += (
+                    f"<div class=wc-est>{e(card.get('estimate_label') or 'Estimated from tokens')}"
+                    f"  {e(card.get('estimate_pct_label') or '')}</div>"
+                )
+                if card.get("dollar_label"):
+                    big += f"<div class=wc-sub>{e(card['dollar_label'])}</div>"
+        bar_cls = "wc-bar est" if card.get("estimated") and not card.get("recorded") else "wc-bar"
         card_html = (
             "<div class=weekly-card>"
             "<div class=wc-title>Weekly included usage</div>"
             f"<div class=wc-big>{big}</div>"
-            "<div class=wc-bar>"
+            f"<div class={bar_cls}>"
             f"<i class=build style='width:{(card.get('build_pct') or 0):.3f}%'></i>"
             f"<i class=bot style='width:{(card.get('bot_pct') or 0):.3f}%'></i>"
             "</div>"
@@ -4544,7 +4846,9 @@ def build_html(ctx: dict) -> str:
             f"<span><i class=dot build></i> {e(card['build_label'])}</span>"
             f"<span><i class=dot bot></i> {e(card['bot_label'])}</span>"
             + (f"<span class=resets>{e(card['resets_label'])}</span>" if card.get("resets_label") else "")
-            + "</div></div>"
+            + "</div>"
+            + (f"<p class=wc-est-note>{e(card['estimate_note'])}</p>" if card.get("estimate_note") else "")
+            + "</div>"
         )
     week_total = ctx.get("week_total") or 1
     rows = []
@@ -4661,6 +4965,10 @@ small,.dim{{color:{FG_DIM}}}
 .weekly-card .wc-bar i{{display:block;height:100%}}
 .weekly-card .wc-bar i.build{{background:{WEEK_CARD_TEAL}}}
 .weekly-card .wc-bar i.bot{{background:{WEEK_CARD_ORANGE}}}
+.weekly-card .wc-bar.est i.build{{background:repeating-linear-gradient(135deg,{WEEK_CARD_TEAL_EST} 0 3px,{WEEK_CARD_TEAL_HATCH} 3px 6px)}}
+.weekly-card .wc-bar.est i.bot{{background:repeating-linear-gradient(135deg,{WEEK_CARD_ORANGE_EST} 0 3px,{WEEK_CARD_ORANGE_HATCH} 3px 6px)}}
+.weekly-card .wc-est{{font-size:16px;font-weight:600;color:{WEEK_CARD_BIG};margin-top:8px}}
+.weekly-card .wc-est-note{{color:{WEEK_CARD_USED};font-size:12px;margin:10px 0 0;line-height:1.35}}
 .weekly-card .wc-foot{{display:flex;align-items:center;gap:18px;margin-top:14px;color:{WEEK_CARD_LEGEND};font-size:13px}}
 .weekly-card .wc-foot .dot{{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;vertical-align:middle}}
 .weekly-card .wc-foot .dot.build{{background:{WEEK_CARD_TEAL}}}
@@ -4787,7 +5095,7 @@ def render_top_boxes(ctx: dict) -> bytes:
     from PIL import Image, ImageDraw
     live = ctx.get("live") or {}
     model = ctx.get("week") or {}
-    card = week_included_card(live, model, wend=ctx.get("wend"))
+    card = week_included_card_from_ctx(ctx, live, model)
     eff = ctx.get("token_efficiency") or {}
     boxes = eff.get("boxes") or price_rate_boxes(live, eff)
     nrows = (len(boxes) + 2) // 3 if boxes else 0
@@ -4862,7 +5170,7 @@ def render_summary_top(ctx: dict) -> bytes:
     live = ctx.get("live") or {}
     model = ctx.get("week") or {}
     ts = ctx.get("token_stats") or {}
-    card = week_included_card(live, model, wend=ctx.get("wend"))
+    card = week_included_card_from_ctx(ctx, live, model)
     od = ctx.get("ondemand_dollars") or 0
     eff = ctx.get("token_efficiency") or {}
     od_h = 26 if od else 0
@@ -5721,6 +6029,8 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
             weeks, views = build_history_index(conn, wend, ctx, now)
         ctx["history_weeks"] = weeks
         ctx["history_views"] = views
+        cal = build_included_estimate_calibration(ctx, views)
+        ctx["included_estimate_cal"] = cal
         if weeks:
             current = next((w for w in weeks if w.get("is_current")), weeks[0])
             ctx["week_label"] = current.get("label") or ctx["week_label"]
@@ -6076,7 +6386,7 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
             if not dest.is_file() or dest.stat().st_size < 1000:
                 raise RuntimeError(f"chart PNG was not written: {dest}")
             written.append(dest.name)
-            card = week_included_card(view.get("live"), view.get("week"), wend=view.get("wend"))
+            card = week_included_card_from_ctx(view)
             dest = out_dir / f"week-history-{tag}-included-card.png"
             dest.write_bytes(render_week_included_card(card))
             if not dest.is_file() or dest.stat().st_size < 500:
@@ -6129,6 +6439,8 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
                 return False, "official past week missing included dollars per day"
             if not (view.get("_included_card") or {}).get("recorded"):
                 return False, "official past week included-usage card missing official figures"
+            if (view.get("_included_card") or {}).get("estimated"):
+                return False, "official past week included-usage card was marked estimated"
             if not any(r.get("included") for r in (view.get("dollars_per_day") or {}).get("rows") or []):
                 return False, "official past week dollars per day were all zero"
             if not view.get("has_official_pct"):
@@ -6144,6 +6456,15 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
             card = view.get("_included_card") or {}
             if card.get("recorded") is not False or "not recorded" not in (card.get("used_pct_label") or ""):
                 return False, "token-only week included-usage card should say not recorded"
+            if not card.get("estimated") or "Estimated from tokens" not in (card.get("estimate_label") or ""):
+                return False, "token-only week included-usage card missing Estimated from tokens"
+            if not (card.get("used_pct") or 0) > 0:
+                return False, "token-only week token estimate was zero"
+            enote = card.get("estimate_note") or ""
+            if "Nov 23" not in enote or "This week" not in enote:
+                return False, f"estimate note missing calibration weeks: {enote!r}"
+            if card.get("recorded"):
+                return False, "token estimate was stored as official"
             if (view.get("week") or {}).get("y_unit") != "tokens":
                 return False, "token-only week was not drawn in tokens"
             if not view.get("history_note"):
@@ -6166,10 +6487,22 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
         if not this.get("view_is_current"):
             return False, "This week view was not current"
         oldest, newest = weeks[-1], weeks[0]
+        est_bits = []
+        for w in weeks:
+            if w.get("has_official_pct"):
+                continue
+            ev = apply_history_view(ctx, w["key"])
+            cinfo = week_included_card_from_ctx(ev)
+            if cinfo.get("estimated") and cinfo.get("used_pct") is not None:
+                tag = f"{w['label']} est. {cinfo['used_pct']:.1f}%"
+                if w.get("partial"):
+                    tag += " (incomplete)"
+                est_bits.append(tag)
         detail = (
             f"ok: {len(weeks)} stored weeks, {len(official)} with official weekly %; "
             f"newest {newest['label']}; oldest {oldest['label']}"
             + ("; oldest week is incomplete" if oldest.get("partial") else "")
+            + (("; estimates: " + "; ".join(est_bits)) if est_bits else "")
             + f"; wrote {', '.join(written)} in {out_dir}"
         )
         return True, detail
@@ -7335,8 +7668,16 @@ class UsageApp:
         width = max(int(width), 400)
         pad_x, pad_y = 20, 16
         recorded = info.get("recorded", True)
+        estimated = bool(info.get("estimated")) and not recorded
         has_goal = bool(recorded and info.get("target_pct") is not None)
-        if not recorded:
+        note = (info.get("estimate_note") or "").strip() if estimated else ""
+        # ~90 chars per line at 10pt on a typical 1100px card
+        note_lines = 0
+        if note:
+            note_lines = max(1, (len(note) + 89) // 90)
+        if estimated:
+            height = 232 + 16 * note_lines
+        elif not recorded:
             height = 200
         else:
             height = 200 if has_goal else 188
@@ -7358,11 +7699,30 @@ class UsageApp:
             c.create_text(pad_x, 42, anchor="nw", text="not recorded",
                           fill=WEEK_CARD_BIG, font=("Segoe UI", 22, "bold"))
             c.create_text(
-                pad_x, 74, anchor="nw",
+                pad_x, 74 if not estimated else 72, anchor="nw",
                 text=info.get("used_sub") or "Official weekly percent and dollars were not recorded for this week.",
                 fill=WEEK_CARD_USED, font=("Segoe UI", 11),
             )
-            bar_y, bar_h = 108, 6
+            if estimated:
+                est_l = info.get("estimate_label") or "Estimated from tokens"
+                c.create_text(pad_x, 92, anchor="nw", text=est_l,
+                              fill=WEEK_CARD_BIG, font=("Segoe UI", 11, "bold"))
+                try:
+                    tid = c.create_text(0, -40, anchor="nw", text=est_l, font=("Segoe UI", 11, "bold"))
+                    bb = c.bbox(tid)
+                    c.delete(tid)
+                    est_x = pad_x + ((bb[2] - bb[0]) if bb else 140) + 12
+                except Exception:
+                    est_x = pad_x + 160
+                c.create_text(est_x, 90, anchor="nw",
+                              text=info.get("estimate_pct_label") or "",
+                              fill=WEEK_CARD_BIG, font=("Segoe UI", 16, "bold"))
+                if info.get("dollar_label"):
+                    c.create_text(pad_x, 112, anchor="nw", text=info["dollar_label"],
+                                  fill=WEEK_CARD_USED, font=("Segoe UI", 11))
+                bar_y, bar_h = 134, 6
+            else:
+                bar_y, bar_h = 108, 6
             has_goal = False
         else:
             used = info.get("used_pct_label") or "0% used"
@@ -7387,12 +7747,21 @@ class UsageApp:
         bx = bar_x1
         build_w = bar_w * max(float(info.get("build_pct") or 0), 0) / 100.0
         bot_w = bar_w * max(float(info.get("bot_pct") or 0), 0) / 100.0
-        if build_w > 0:
-            c.create_rectangle(bx, bar_y, bx + build_w, bar_y + bar_h, fill=WEEK_CARD_TEAL, outline=WEEK_CARD_TEAL)
+        show_bar = recorded or estimated
+        segs = []
+        if show_bar and build_w > 0:
+            segs.append((bx, bx + build_w, WEEK_CARD_TEAL_EST if estimated else WEEK_CARD_TEAL,
+                         WEEK_CARD_TEAL_HATCH if estimated else None))
             bx += build_w
-        if bot_w > 0:
-            c.create_rectangle(bx, bar_y, bx + bot_w, bar_y + bar_h, fill=WEEK_CARD_ORANGE, outline=WEEK_CARD_ORANGE)
-        foot_y = 124
+        if show_bar and bot_w > 0:
+            segs.append((bx, bx + bot_w, WEEK_CARD_ORANGE_EST if estimated else WEEK_CARD_ORANGE,
+                         WEEK_CARD_ORANGE_HATCH if estimated else None))
+        for xa, xb, fill, hatch in segs:
+            c.create_rectangle(xa, bar_y, xb, bar_y + bar_h, fill=fill, outline=fill)
+            if hatch:
+                for x1s, y1s, x2s, y2s in _hatch_segments(xa, bar_y, xb, bar_y + bar_h, spacing=4):
+                    c.create_line(x1s, y1s, x2s, y2s, fill=hatch, width=1)
+        foot_y = 124 if not estimated else 152
         if has_goal:
             # Light blue marker at today's adjusted-pace goal, label just under the bar.
             tp = min(max(float(info["target_pct"]), 0.0), 100.0)
@@ -7412,8 +7781,10 @@ class UsageApp:
             foot_y = 144
         # legend
         lx = pad_x
-        for color, label in ((WEEK_CARD_TEAL, info.get("build_label") or "Grok Build"),
-                             (WEEK_CARD_ORANGE, info.get("bot_label") or "Grok Bot")):
+        build_color = WEEK_CARD_TEAL_EST if estimated else WEEK_CARD_TEAL
+        bot_color = WEEK_CARD_ORANGE_EST if estimated else WEEK_CARD_ORANGE
+        for color, label in ((build_color, info.get("build_label") or "Grok Build"),
+                             (bot_color, info.get("bot_label") or "Grok Bot")):
             c.create_oval(lx, foot_y + 5, lx + 8, foot_y + 13, fill=color, outline=color)
             c.create_text(lx + 14, foot_y + 2, anchor="nw", text=label,
                           fill=WEEK_CARD_LEGEND, font=("Segoe UI", 10))
@@ -7428,6 +7799,10 @@ class UsageApp:
         if info.get("resets_label"):
             c.create_text(width - pad_x, foot_y + 2, anchor="ne", text=info["resets_label"],
                           fill=WEEK_CARD_RESETS, font=("Segoe UI", 10))
+        if estimated and note:
+            c.create_text(pad_x, foot_y + 22, anchor="nw", text=note,
+                          fill=WEEK_CARD_USED, font=("Segoe UI", 9),
+                          width=max(width - 2 * pad_x, 200))
 
     def populate(self, ctx: dict) -> None:
         self.ctx = ctx
@@ -7510,7 +7885,7 @@ class UsageApp:
             self.banner_label.configure(text="")
 
         self._clear(self.tiles)
-        card_info = week_included_card(live, model, wend=ctx.get("wend"))
+        card_info = week_included_card_from_ctx(ctx, live, model)
         self._daily_target = daily_end_target(model) if not viewing_past else None
         if card_info.get("recorded") and self._daily_target:
             card_info["target_pct"] = self._daily_target["pct"]
