@@ -1975,6 +1975,135 @@ def load_latest_weekly_snapshot(conn: sqlite3.Connection) -> dict | None:
     return live
 
 
+def _same_instant(a, b, slack: float = 2.0) -> bool:
+    """True when two timestamps (datetime or ISO string) are within slack seconds."""
+    ta = a if isinstance(a, datetime) else _parse_ts(a)
+    tb = b if isinstance(b, datetime) else _parse_ts(b)
+    if ta is None or tb is None:
+        return False
+    if ta.tzinfo is None:
+        ta = ta.replace(tzinfo=timezone.utc)
+    if tb.tzinfo is None:
+        tb = tb.replace(tzinfo=timezone.utc)
+    return abs((ta - tb).total_seconds()) < slack
+
+
+def week_range_label(wstart: datetime, wend: datetime, *, is_current: bool = False) -> str:
+    """Short ET date range, e.g. 'Nov 23 – Nov 30, 2026' or 'This week (Nov 30 – Dec 7, 2026)'."""
+    a = wstart.astimezone(TZ)
+    b = wend.astimezone(TZ)
+
+    def day(dt: datetime) -> str:
+        return dt.strftime("%b %d").replace(" 0", " ")
+
+    if a.year != b.year:
+        text = f"{day(a)}, {a.year} – {day(b)}, {b.year}"
+    else:
+        text = f"{day(a)} – {day(b)}, {b.year}"
+    if is_current:
+        return f"This week ({text})"
+    return text
+
+
+def week_key(wend: datetime) -> str:
+    """Stable id for a reset-aligned week (UTC end instant)."""
+    return wend.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def load_weekly_snapshot_for_window(conn: sqlite3.Connection, wstart: datetime,
+                                    wend: datetime) -> tuple[dict | None, datetime | None]:
+    """Newest weekly_snapshots row for this reset week. Returns (live, fetched_at)."""
+    rows = conn.execute(
+        """
+        SELECT fetched_at, resets_at, used_cents, budget_cents, pct, week_start, week_end, by_product_json
+        FROM weekly_snapshots
+        ORDER BY id DESC
+        """
+    ).fetchall()
+    picked = None
+    for row in rows:
+        if _same_instant(row["week_end"], wend) or _same_instant(row["resets_at"], wend) \
+                or _same_instant(row["week_start"], wstart):
+            picked = row
+            break
+    if not picked:
+        return None, None
+    live: dict = {"by_product_cents": {}}
+    if picked["resets_at"]:
+        live["resets_at"] = picked["resets_at"]
+    if picked["used_cents"] is not None:
+        live["used_cents"] = float(picked["used_cents"])
+    if picked["budget_cents"] is not None:
+        live["budget_cents"] = float(picked["budget_cents"])
+    if picked["pct"] is not None:
+        live["pct"] = float(picked["pct"])
+    try:
+        live["by_product_cents"] = json.loads(picked["by_product_json"] or "{}") or {}
+    except (TypeError, ValueError):
+        live["by_product_cents"] = {}
+    return live, _parse_ts(picked["fetched_at"])
+
+
+def list_stored_weeks(conn: sqlite3.Connection, current_wend: datetime,
+                      now: datetime | None = None) -> list[dict]:
+    """Reset-aligned weeks that have stored events or a weekly snapshot, newest first.
+
+    Only weeks with at least one billing event or an official weekly snapshot are
+    included. The oldest week is marked partial when events start after it began.
+    """
+    now = now or datetime.now(timezone.utc)
+    current_wend = current_wend.astimezone(timezone.utc)
+    oldest = oldest_event_time(conn)
+    row = conn.execute(
+        "SELECT MIN(week_start) FROM weekly_snapshots WHERE week_start IS NOT NULL AND week_start != ''"
+    ).fetchone()
+    oldest_snap = _parse_ts(row[0]) if row and row[0] else None
+    floor = oldest
+    if oldest_snap and (floor is None or oldest_snap < floor):
+        floor = oldest_snap
+    weeks: list[dict] = []
+    end = current_wend
+    for _ in range(52):
+        start = end - timedelta(days=7)
+        ev = conn.execute(
+            """
+            SELECT COUNT(*) AS n, MIN(event_time) AS first_event
+            FROM events
+            WHERE event_epoch >= ? AND event_epoch < ?
+            """,
+            (start.timestamp(), end.timestamp()),
+        ).fetchone()
+        ev_n = int(ev["n"] or 0)
+        first_event = _parse_ts(ev["first_event"]) if ev and ev["first_event"] else None
+        live, fetched_at = load_weekly_snapshot_for_window(conn, start, end)
+        is_current = _same_instant(end, current_wend)
+        if ev_n or live is not None or is_current:
+            official = bool(live is not None and live.get("pct") is not None)
+            # Incomplete only when stored history itself starts after this week began
+            # (not merely because the first event that week was hours after the reset).
+            partial = bool(oldest is not None and oldest > start + timedelta(minutes=1))
+            if ev_n == 0 and official is False and is_current is False:
+                pass
+            else:
+                weeks.append({
+                    "key": week_key(end),
+                    "wstart": start,
+                    "wend": end,
+                    "label": week_range_label(start, end, is_current=is_current),
+                    "is_current": is_current,
+                    "has_official_pct": official,
+                    "event_count": ev_n,
+                    "partial": partial,
+                    "first_event": first_event,
+                    "snapshot_fetched_at": fetched_at,
+                    "live": live,
+                })
+        if floor is not None and end <= floor and ev_n == 0:
+            break
+        end = start
+    return weeks
+
+
 def load_daily_points(conn: sqlite3.Connection, start: date, today: date) -> tuple[dict, dict, dict]:
     tokens, included, cost = {}, {}, {}
     rows = conn.execute(
@@ -2580,6 +2709,165 @@ def weekly_window(live: dict | None) -> tuple[datetime, datetime, str]:
     return end - timedelta(days=7), end, note
 
 
+def _history_note_for(week: dict) -> str:
+    """Plain-language note when a past week is missing official % or is incomplete."""
+    parts = []
+    if week.get("partial") and week.get("first_event") is not None:
+        parts.append(
+            f"Stored billing events begin {et(week['first_event'])}, so this week is incomplete."
+        )
+    if not week.get("has_official_pct"):
+        parts.append(
+            "Official weekly percent and dollar totals were not stored for this week. "
+            "Showing tokens from stored billing events."
+        )
+    elif week.get("snapshot_fetched_at") is not None and not week.get("is_current"):
+        parts.append(
+            f"Weekly percent and dollars are from the last stored snapshot at {et(week['snapshot_fetched_at'])}."
+        )
+    return " ".join(parts)
+
+
+def build_one_history_view(conn: sqlite3.Connection, week: dict, base: dict,
+                           now: datetime) -> dict:
+    """Week-scoped fields for one stored reset week. Read-only; does not write the store."""
+    wstart, wend = week["wstart"], week["wend"]
+    products = list(base.get("products") or [])
+    live = week.get("live") if week.get("has_official_pct") else None
+    event_rows = events_in_window(conn, wstart, wend)
+    ev_products = sorted({(ev["product"] or "?") for ev in event_rows if ev["product"]})
+    for p in ev_products:
+        if p not in products:
+            products.append(p)
+    buckets = week_buckets(wstart, wend)
+    official = bool(week.get("has_official_pct") and live and live.get("pct") is not None)
+    unit = "pct" if official else "tokens"
+    week_complete = wend <= now + timedelta(seconds=1)
+    week_model = build_week_model(
+        live, buckets, {}, {}, products, now,
+        event_rows=event_rows,
+        week_complete=week_complete,
+        y_unit=unit,
+    )
+    label = week["label"]
+    if official:
+        week_model["chart_title"] = f"Week of {week_range_label(wstart, wend)}: budget"
+    else:
+        week_model["chart_title"] = f"Week of {week_range_label(wstart, wend)}: tokens"
+    token_stats = compute_week_token_stats(
+        event_rows, base.get("api_tokens") or {}, wstart, wend, now,
+        today_start=week_model.get("today_start"),
+        today_end=week_model.get("today_end") or wend,
+        live_tokens=None,
+        range_start=None, range_end=None,
+    )
+    model_breakdown = compute_model_breakdown(
+        event_rows, wstart, wend,
+        week_total=token_stats.get("week_total") or None,
+    )
+    cache_stats = compute_cache_stats(event_rows, wstart, wend, buckets)
+    token_efficiency = compute_token_efficiency(live, token_stats) if official else {}
+    split_tokens: dict = defaultdict(float)
+    for ev in event_rows:
+        if (ev["usage_type"] or "").lower() == "free":
+            continue
+        split_tokens[ev["product"] or "?"] += ev["tokens"] or 0.0
+    split = sorted((kv for kv in split_tokens.items() if kv[1] > 0), key=lambda x: -x[1]) or [("none", 0)]
+    week_total = sum(t for _, t in split)
+    history_note = _history_note_for(week)
+    wnote = (
+        f"Stored billing events for {week_range_label(wstart, wend)} "
+        f"({week.get('event_count') or 0} events)"
+    )
+    if history_note:
+        wnote += "; " + history_note
+    viewing = (
+        f"Viewing {week_range_label(wstart, wend)}, a past week. "
+        "Auto-refresh still updates this week in the background."
+    )
+    return {
+        "live": live or {},
+        "wstart": wstart,
+        "wend": wend,
+        "wnote": wnote,
+        "week": week_model,
+        "week_total": week_total,
+        "split": split,
+        "token_stats": token_stats,
+        "model_breakdown": model_breakdown,
+        "cache_stats": cache_stats,
+        "token_efficiency": token_efficiency,
+        "week_label": label,
+        "week_chart_title": week_model.get("chart_title"),
+        "history_note": history_note,
+        "history_banner": viewing,
+        "view_is_current": False,
+        "has_official_pct": official,
+        "week_partial": bool(week.get("partial")),
+        "products": products,
+        "ondemand_dollars": 0,
+    }
+
+
+def build_history_index(conn: sqlite3.Connection, current_wend: datetime,
+                        base: dict, now: datetime) -> tuple[list[dict], dict]:
+    """List stored weeks and precompute past-week views. Read-only."""
+    weeks = list_stored_weeks(conn, current_wend, now=now)
+    views: dict = {}
+    for week in weeks:
+        # Public metadata only in the list (no live snapshot payload).
+        meta = {k: week[k] for k in (
+            "key", "wstart", "wend", "label", "is_current", "has_official_pct",
+            "event_count", "partial", "first_event", "snapshot_fetched_at",
+        )}
+        week["_meta"] = meta
+        if week["is_current"]:
+            continue
+        views[week["key"]] = build_one_history_view(conn, week, base, now)
+    public = [week["_meta"] for week in weeks]
+    return public, views
+
+
+def apply_history_view(base_ctx: dict, key: str | None) -> dict:
+    """Return a display ctx for the selected week. Current week uses base_ctx as-is."""
+    ctx = dict(base_ctx or {})
+    weeks = ctx.get("history_weeks") or []
+    current = next((w for w in weeks if w.get("is_current")), None)
+    current_key = current["key"] if current else None
+    if not key or key == current_key:
+        ctx["view_is_current"] = True
+        ctx["week_label"] = (current or {}).get("label") or week_range_label(
+            ctx.get("wstart") or datetime.now(timezone.utc),
+            ctx.get("wend") or datetime.now(timezone.utc),
+            is_current=True,
+        )
+        ctx["week_chart_title"] = "This week's budget"
+        ctx["history_note"] = ""
+        ctx["history_banner"] = ""
+        if ctx.get("week"):
+            ctx["week"] = dict(ctx["week"])
+            ctx["week"]["chart_title"] = "This week's budget"
+        return ctx
+    view = (ctx.get("history_views") or {}).get(key)
+    if not view:
+        return apply_history_view(base_ctx, current_key)
+    merged = dict(ctx)
+    merged.update(view)
+    merged["history_weeks"] = weeks
+    merged["history_views"] = ctx.get("history_views") or {}
+    merged["made_at"] = ctx.get("made_at")
+    merged["tokens_per_day"] = ctx.get("tokens_per_day")
+    merged["dollars_per_day"] = ctx.get("dollars_per_day")
+    merged["sources"] = ctx.get("sources")
+    merged["ok"] = ctx.get("ok", True)
+    merged["message"] = ctx.get("message")
+    merged["banner"] = ctx.get("banner")
+    merged["banner_kind"] = ctx.get("banner_kind")
+    merged["live_daily_ok"] = ctx.get("live_daily_ok")
+    merged["timings"] = ctx.get("timings")
+    return merged
+
+
 def day_in_week(day: str, wstart: datetime, wend: datetime) -> bool:
     """Include a YYYY-MM-DD bucket if its UTC noon falls inside the weekly window."""
     try:
@@ -2956,7 +3244,8 @@ def compute_week_token_stats(event_rows, api_tokens, wstart: datetime, wend: dat
 
 
 def build_week_model(live, buckets, token_by, included_by, products, now: datetime,
-                     event_rows=None, event_stats=None) -> dict:
+                     event_rows=None, event_stats=None, week_complete: bool = False,
+                     y_unit: str | None = None) -> dict:
     """Allocate the live weekly % across the 7 reset-time days.
 
     When billing events are available, each event is bucketed by its timestamp
@@ -2972,6 +3261,9 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
     estimated = True
     weight_name = "included tokens" if included_by else "tokens"
     event_stats = dict(event_stats or {})
+    unit = (y_unit or "pct").lower()
+    if unit not in ("pct", "tokens"):
+        unit = "pct"
 
     used_events = []
     if event_rows:
@@ -2994,7 +3286,10 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
             cost_sum += (inc if inc else 0.0) or 0.0
         contracted_sum = sum((ev["contracted"] or 0.0) for ev in used_events)
         included_cost_sum = sum((ev["included_cost"] or 0.0) for ev in used_events if ev["included_cost"] is not None)
-        use_cost = included_cost_sum > 0 or contracted_sum > 0
+        # Token-mode charts must use token counts. A few events can carry a
+        # leftover contracted cost of a few dollars and would otherwise become
+        # the only bar heights (near zero) for weeks with no official %.
+        use_cost = unit != "tokens" and (included_cost_sum > 0 or contracted_sum > 0)
         if use_cost:
             weight_name = "event included cost" if included_cost_sum > 0 else "event contracted cost"
             for ev in used_events:
@@ -3036,7 +3331,10 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
 
     now = now.astimezone(timezone.utc)
     current_i = next((i for i, b in enumerate(buckets) if b["start"] <= now < b["end"]), None)
-    if current_i is None and buckets:
+    if week_complete:
+        # A finished past week has no "today": draw every day as complete.
+        current_i = None
+    elif current_i is None and buckets:
         if now < buckets[0]["start"]:
             current_i = 0
         elif now >= buckets[-1]["end"]:
@@ -3060,7 +3358,15 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         for p, v in per[i].items():
             week_tok_by[p] += float(v or 0)
     rates = weekly_product_rates(live, week_tok_by)
-    if rates and budget_cents:
+    if unit == "tokens":
+        # Raw token stacks; do not pretend these are a share of the weekly budget.
+        for i in elapsed:
+            day_pct[i] = totals[i]
+            for p, v in per[i].items():
+                day_split[i][p] = float(v or 0.0)
+        week_token_total = sum(day_pct)
+        ideal = (week_token_total / n) if n else 0.0
+    elif rates and budget_cents:
         for i in elapsed:
             for p, v in per[i].items():
                 r = rates.get(p) or (rates.get("other") if p not in ("grok-build", "grok-bot") else None)
@@ -3068,12 +3374,14 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
                     continue
                 day_split[i][p] = float(v) * r["pct_per_token"]
             day_pct[i] = sum(day_split[i].values())
+        ideal = 100.0 / 7.0
     elif week_pct and elapsed_weight:
         for i in elapsed:
             day_pct[i] = week_pct * (totals[i] / elapsed_weight)
             if totals[i]:
                 for p, v in per[i].items():
                     day_split[i][p] = day_pct[i] * (v / totals[i])
+        ideal = 100.0 / 7.0
     elif elapsed_weight:
         # No live weekly %: show raw token share of the week so far (still estimated).
         for i in elapsed:
@@ -3081,8 +3389,9 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
             if totals[i]:
                 for p, v in per[i].items():
                     day_split[i][p] = day_pct[i] * (v / totals[i])
-
-    ideal = 100.0 / 7.0
+        ideal = 100.0 / 7.0
+    else:
+        ideal = 100.0 / 7.0
     used_before = sum(day_pct[i] for i in range(current_i)) if current_i else 0.0
     days_left = n - current_i if current_i is not None else 0
     adjusted = ((100.0 - used_before) / days_left) if days_left else 0.0
@@ -3102,9 +3411,12 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
     day_targets = []
     used_so_far = 0.0
     for i in range(n):
-        left = n - i
-        day_targets.append(((100.0 - used_so_far) / left) if left else 0.0)
-        used_so_far += day_pct[i]
+        if unit == "tokens":
+            day_targets.append(ideal)
+        else:
+            left = n - i
+            day_targets.append(((100.0 - used_so_far) / left) if left else 0.0)
+            used_so_far += day_pct[i]
 
     today_pct = day_pct[current_i] if current_i is not None else 0.0
     # Today's own target is the same adjusted number as day_targets[today]; the
@@ -3142,6 +3454,8 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         "reset_in_s": reset_in,
         "plan": (live or {}).get("plan"),
         "event_stats": event_stats if not estimated else event_stats,
+        "y_unit": unit,
+        "week_complete": bool(week_complete),
     }
 
 
@@ -3196,6 +3510,26 @@ def week_chart_ymax(drawn_max: float, label_base_max: float = 0.0) -> float:
     return float(ymax)
 
 
+def week_chart_token_ymax(drawn_max: float, label_base_max: float = 0.0) -> float:
+    """Y max for a token week chart: the smallest 1/2/5 * 10^k that fits."""
+    top = max(float(drawn_max or 0.0), 0.0)
+    base = max(float(label_base_max or 0.0), 0.0)
+    need = max(top * WEEK_Y_HEADROOM, (base / (1 - WEEK_LABEL_FRAC)) if base else 0.0, 1.0)
+    exp = 0
+    n = need
+    while n >= 10:
+        n /= 10.0
+        exp += 1
+    while n < 1 and exp > 0:
+        n *= 10.0
+        exp -= 1
+    for step in (1, 2, 5, 10):
+        cand = step * (10 ** exp)
+        if cand >= need:
+            return float(cand)
+    return float(10 * (10 ** exp))
+
+
 def chart_week_budget(model: dict):
     """This week's budget: one bar per 24h day starting at the reset time."""
     apply_dark_rc()
@@ -3208,6 +3542,8 @@ def chart_week_budget(model: dict):
     ideal = model["ideal"]
     current_i = model["current_i"]
     width = 0.62
+    unit = (model.get("y_unit") or "pct").lower()
+    token_mode = unit == "tokens"
 
     # Highlight the current day.
     if current_i is not None:
@@ -3218,7 +3554,7 @@ def chart_week_budget(model: dict):
     # Drawn first so today's actual usage stacks on top; future days show
     # only this bar. Past days have no target bar.
     adj = model["adjusted"] or ideal
-    if current_i is not None:
+    if current_i is not None and not token_mode:
         for i in range(current_i, n):
             ax.bar(i, adj, width=width, color=WEEK_TARGET_BAR, alpha=0.45,
                    edgecolor=WEEK_TARGET_EDGE, linewidth=0.8, zorder=2)
@@ -3245,7 +3581,7 @@ def chart_week_budget(model: dict):
         target = day_targets[i]
         if current_i is not None and i == current_i and model.get("today_target") is not None:
             target = float(model["today_target"])  # same number as the End today header
-        over_target = total > target + 1e-9
+        over_target = (not token_mode) and total > target + 1e-9
         dark, light = (WEEK_OVER_BUILD, WEEK_OVER_BOT) if over_target else (WEEK_BUILD, WEEK_BOT)
         split = model["day_split"][i] or {}
         build = split.get("grok-build") or 0.0
@@ -3275,52 +3611,84 @@ def chart_week_budget(model: dict):
                    fill=False, edgecolor=WEEK_TODAY_EDGE, linewidth=1.6, zorder=4)
         # Past days and today: a short white tick at that day's own target
         # (for today, the same number as the "End today" header).
-        if current_i is None or i <= current_i:
+        if not token_mode and (current_i is None or i <= current_i):
             tick = width * 0.42
             ax.plot([i - tick, i + tick], [target, target],
                     color="#f4f0e6", linewidth=1.6, zorder=7, solid_capstyle="butt")
 
         if total or (current_i is not None and i <= current_i):
             bot = model["day_split"][i].get("grok-bot") or 0
-            label = f"{total:.1f}%"
-            extra = []
-            if build:
-                extra.append(f"Bld {build:.1f}")
-            if bot:
-                extra.append(f"Bot {bot:.1f}")
-            if extras["grok-chat"] >= 0.05:
-                extra.append(f"Chat {extras['grok-chat']:.1f}")
-            if extras["cursor"] >= 0.05:
-                extra.append(f"Cur {extras['cursor']:.1f}")
+            if token_mode:
+                label = fmt_tokens(total)
+                extra = []
+                if build:
+                    extra.append(f"Bld {fmt_tokens(build)}")
+                if bot:
+                    extra.append(f"Bot {fmt_tokens(bot)}")
+                if extras["grok-chat"] > 0:
+                    extra.append(f"Chat {fmt_tokens(extras['grok-chat'])}")
+                if extras["cursor"] > 0:
+                    extra.append(f"Cur {fmt_tokens(extras['cursor'])}")
+            else:
+                label = f"{total:.1f}%"
+                extra = []
+                if build:
+                    extra.append(f"Bld {build:.1f}")
+                if bot:
+                    extra.append(f"Bot {bot:.1f}")
+                if extras["grok-chat"] >= 0.05:
+                    extra.append(f"Chat {extras['grok-chat']:.1f}")
+                if extras["cursor"] >= 0.05:
+                    extra.append(f"Cur {extras['cursor']:.1f}")
             if extra:
                 label += "\n" + "  ".join(extra)
-            ax.text(i, max(y, total, target) + 0.6, label, ha="center", va="bottom",
+            label_y = max(y, total, (0.0 if token_mode else target))
+            ax.text(i, label_y, label, ha="center", va="bottom",
                     fontsize=7, color=FG, zorder=5)
-            label_base_max = max(label_base_max, max(y, total, target) + 0.6)
+            label_base_max = max(label_base_max, label_y)
         drawn_max = max(drawn_max, y, total, target)
 
-    ax.axhline(ideal, color=WEEK_IDEAL, linestyle="--", linewidth=1.4, zorder=6)
-    # Adjusted applies from today through the remaining future days only.
-    if model["days_left"] and current_i is not None:
-        adj = model["adjusted"]
-        ax.plot([current_i - 0.5, n - 0.5], [adj, adj],
-                color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5, zorder=6, solid_capstyle="butt")
-    elif model["days_left"]:
-        ax.axhline(model["adjusted"], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5, zorder=6)
+    if token_mode:
+        if ideal:
+            ax.axhline(ideal, color=WEEK_IDEAL, linestyle="--", linewidth=1.4, zorder=6)
+    else:
+        ax.axhline(ideal, color=WEEK_IDEAL, linestyle="--", linewidth=1.4, zorder=6)
+        # Adjusted applies from today through the remaining future days only.
+        if model["days_left"] and current_i is not None:
+            adj = model["adjusted"]
+            ax.plot([current_i - 0.5, n - 0.5], [adj, adj],
+                    color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5, zorder=6, solid_capstyle="butt")
+        elif model["days_left"]:
+            ax.axhline(model["adjusted"], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5, zorder=6)
 
-    ax.set_ylabel("% of weekly limit")
-    ax.set_title("This week's budget")
+    default_title = "This week's tokens" if token_mode else "This week's budget"
+    ax.set_ylabel("Tokens" if token_mode else "% of weekly limit")
+    ax.set_title(model.get("chart_title") or default_title)
     ax.set_xticks(x)
     xticks = []
     for i, b in enumerate(buckets):
-        cum = f"{model['cumulative'][i]:.1f}%"
+        if token_mode:
+            cum = fmt_tokens(model["cumulative"][i])
+        else:
+            cum = f"{model['cumulative'][i]:.1f}%"
         xticks.append(f"{b['label']}\n{cum}")
     ax.set_xticklabels(xticks, fontsize=8)
     # Auto-scale to what is drawn: bars, white ticks (past days and today),
     # Ideal and Adjusted. Future days' day_targets are not drawn (the last day's
     # can be 100%), so they no longer force a 0-100 axis.
-    drawn_max = max(drawn_max, ideal, (model["adjusted"] or 0.0) if model["days_left"] else 0.0)
-    ax.set_ylim(0, week_chart_ymax(drawn_max, label_base_max))
+    if token_mode:
+        drawn_max = max(drawn_max, ideal or 0.0)
+        ymax = week_chart_token_ymax(drawn_max, label_base_max)
+    else:
+        drawn_max = max(drawn_max, ideal, (model["adjusted"] or 0.0) if model["days_left"] else 0.0)
+        ymax = week_chart_ymax(drawn_max, label_base_max)
+    ax.set_ylim(0, ymax)
+    # Reposition bar labels with a small gap now that Y max is known.
+    if token_mode:
+        gap = ymax * 0.015
+        for t in list(ax.texts):
+            x_t, y_t = t.get_position()
+            t.set_position((x_t, y_t + gap))
     ax.set_xlim(-0.6, n - 0.4)
     ax.grid(True, axis="y", alpha=0.35)
     handles = [
@@ -3342,16 +3710,22 @@ def chart_week_budget(model: dict):
                         ("other", WEEK_OTHER, "Other")):
         if seen[k] or k in STACK_ALWAYS_LEGEND:
             handles.append(Patch(facecolor=col, edgecolor=BG, label=lab))
-    handles += [
-        Patch(facecolor=WEEK_OVER_BUILD, edgecolor=BG, label="Build over target"),
-        Patch(facecolor=WEEK_OVER_BOT, edgecolor=BG, label="Bot over target"),
-        Patch(facecolor=WEEK_OVER_CHAT, edgecolor=BG, label="Chat over target"),
-        Patch(facecolor=WEEK_OVER_CURSOR, edgecolor=BG, label="Cursor over target"),
-        Line2D([0], [0], color=WEEK_IDEAL, linestyle="--", linewidth=1.4, label=f"Ideal  {ideal:.1f}%"),
-    ]
-    if model["days_left"]:
-        handles.append(Line2D([0], [0], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5,
-                              label=f"Adjusted  {model['adjusted']:.1f}%"))
+    if token_mode:
+        if ideal:
+            handles.append(Line2D([0], [0], color=WEEK_IDEAL, linestyle="--", linewidth=1.4,
+                                  label=f"Even pace  {fmt_tokens(ideal)}"))
+        ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _p: fmt_tokens(v) if v else "0"))
+    else:
+        handles += [
+            Patch(facecolor=WEEK_OVER_BUILD, edgecolor=BG, label="Build over target"),
+            Patch(facecolor=WEEK_OVER_BOT, edgecolor=BG, label="Bot over target"),
+            Patch(facecolor=WEEK_OVER_CHAT, edgecolor=BG, label="Chat over target"),
+            Patch(facecolor=WEEK_OVER_CURSOR, edgecolor=BG, label="Cursor over target"),
+            Line2D([0], [0], color=WEEK_IDEAL, linestyle="--", linewidth=1.4, label=f"Ideal  {ideal:.1f}%"),
+        ]
+        if model["days_left"]:
+            handles.append(Line2D([0], [0], color=WEEK_ADJUSTED, linestyle="-", linewidth=1.5,
+                                  label=f"Adjusted  {model['adjusted']:.1f}%"))
     legend_above(ax, handles)
     fig.tight_layout()
     return fig
@@ -4987,6 +5361,9 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
         "wstart": datetime.now(timezone.utc), "wend": datetime.now(timezone.utc), "wnote": "",
         "week": {}, "made_at": datetime.now(timezone.utc), "live_daily_ok": False,
         "timings": timings,
+        "history_weeks": [], "history_views": {}, "view_is_current": True,
+        "week_label": "", "week_chart_title": "This week's budget",
+        "history_note": "", "history_banner": "",
     }
     if not live_tokens and not api_tokens and not csv_tokens:
         return empty
@@ -5177,7 +5554,28 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
         # For a snapshot load, "Last refreshed" / "as of" is the time the collector
         # fetched the data, not the time the window reloaded it, so old data looks old.
         "made_at": snap_fetched_at or now, "live_daily_ok": live_daily_ok, "timings": timings,
+        "api_tokens": api_tokens,
+        "history_weeks": [],
+        "history_views": {},
+        "view_is_current": True,
+        "week_label": week_range_label(wstart, wend, is_current=True),
+        "week_chart_title": "This week's budget",
+        "history_note": "",
+        "history_banner": "",
     }
+    try:
+        with open_store() as conn:
+            weeks, views = build_history_index(conn, wend, ctx, now)
+        ctx["history_weeks"] = weeks
+        ctx["history_views"] = views
+        if weeks:
+            current = next((w for w in weeks if w.get("is_current")), weeks[0])
+            ctx["week_label"] = current.get("label") or ctx["week_label"]
+        log(f"  stored weeks with data: {len(weeks)}"
+            + (f" (oldest {weeks[-1]['label']})" if weeks else ""))
+    except Exception as ex:
+        log(f"  history week index failed: {type(ex).__name__}")
+        crash_log("history week index failed", ex)
     if timings:
         log("  timings: " + ", ".join(f"{k} {v:.2f}s" for k, v in timings.items()))
     if live and live.get("pct") is not None:
@@ -5468,6 +5866,116 @@ def self_test_autorefresh() -> tuple[bool, str]:
         NAS_SNAPSHOT = saved
     return True, (f"ok: decision rules and file signature work; checks every {AUTO_REFRESH_SEC}s, "
                   f"reloads after {AUTO_REFRESH_SETTLE_SEC}s settle")
+
+
+def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
+    """No window: list stored weeks, build past-week views, render charts to PNGs.
+
+    Uses a temp state directory and a copy of the store so nothing is written next
+    to the live app's settings or the collector snapshot.
+    """
+    import tempfile
+    import types
+
+    store_path = Path(store_path)
+    out_dir = Path(out_dir)
+    if not store_path.is_file():
+        return False, f"store not found: {store_path}"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    saved_state = STATE_DIR
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="grok-usage-hist-"))
+        _set_state_dir_for_test(tmp)
+        work = tmp / "usage-test.sqlite"
+        src = sqlite3.connect(str(store_path))
+        dst = sqlite3.connect(str(work))
+        src.backup(dst)
+        dst.close()
+        src.close()
+        args = types.SimpleNamespace(days=30, no_api=True, no_live=True, no_prompt=True, csv=None)
+        ctx = collect_data(args, skip_network=True, store_path=work)
+        weeks = ctx.get("history_weeks") or []
+        if len(weeks) < 2:
+            return False, f"expected several stored weeks, got {len(weeks)}"
+        current = [w for w in weeks if w.get("is_current")]
+        if len(current) != 1:
+            return False, f"expected one current week, got {len(current)}"
+        official = [w for w in weeks if w.get("has_official_pct")]
+        past = [w for w in weeks if not w.get("is_current")]
+        if not past:
+            return False, "no past weeks with stored data"
+        written: list[str] = []
+
+        def render(week: dict, tag: str) -> dict:
+            view = apply_history_view(ctx, week["key"]) if not week.get("is_current") else apply_history_view(ctx, week["key"])
+            model = dict(view.get("week") or {})
+            if not model.get("buckets"):
+                raise RuntimeError(f"no week model for {week['label']}")
+            if week.get("is_current"):
+                model["chart_title"] = model.get("chart_title") or "This week's budget"
+            fig = chart_week_budget(model)
+            dest = out_dir / f"week-history-{tag}.png"
+            dest.write_bytes(fig_to_png(fig))
+            try:
+                plt.close(fig)
+            except Exception:
+                pass
+            if not dest.is_file() or dest.stat().st_size < 1000:
+                raise RuntimeError(f"chart PNG was not written: {dest}")
+            written.append(dest.name)
+            return view
+
+        render(current[0], "current")
+        official_past = [w for w in past if w.get("has_official_pct")]
+        token_past = [w for w in past if not w.get("has_official_pct")]
+        if official_past:
+            view = render(official_past[0], "official-pct")
+            if not view.get("has_official_pct"):
+                return False, "official past week lost its percent"
+            if view.get("view_is_current"):
+                return False, "past week marked as current"
+            if (view.get("week") or {}).get("current_i") is not None:
+                return False, "completed past week still has a today index"
+        if token_past:
+            view = render(token_past[0], "tokens-only")
+            if (view.get("week") or {}).get("y_unit") != "tokens":
+                return False, "token-only week was not drawn in tokens"
+            if not view.get("history_note"):
+                return False, "token-only week missing the note that official percent is unavailable"
+            if not any(view.get("week", {}).get("day_pct") or []):
+                return False, f"token-only week {token_past[0]['label']} had no token bars"
+        # Oldest week, when it is not the same as the first token-only week
+        oldest = weeks[-1]
+        if not oldest.get("is_current") and (not token_past or oldest["key"] != token_past[0]["key"]):
+            view = render(oldest, "oldest")
+            if oldest.get("event_count") and not any(view.get("week", {}).get("day_pct") or []):
+                return False, f"oldest week {oldest['label']} had events but no token bars"
+        partial = [w for w in weeks if w.get("partial")]
+        if partial and (not token_past or partial[0]["key"] != token_past[0]["key"]):
+            render(partial[0], "partial")
+        kept = apply_history_view(ctx, past[0]["key"])
+        if kept.get("view_is_current") or kept.get("wend") != past[0]["wend"]:
+            return False, "apply_history_view did not keep the selected past week"
+        this = apply_history_view(ctx, current[0]["key"])
+        if not this.get("view_is_current"):
+            return False, "This week view was not current"
+        oldest, newest = weeks[-1], weeks[0]
+        detail = (
+            f"ok: {len(weeks)} stored weeks, {len(official)} with official weekly %; "
+            f"newest {newest['label']}; oldest {oldest['label']}"
+            + ("; oldest week is incomplete" if oldest.get("partial") else "")
+            + f"; wrote {', '.join(written)} in {out_dir}"
+        )
+        return True, detail
+    finally:
+        _set_state_dir_for_test(saved_state)
+
+
+def _set_state_dir_for_test(path: Path) -> None:
+    """Point the module's state dir at a temp folder (or restore it). Test only."""
+    global STATE_DIR
+    STATE_DIR = Path(path)
+    _refresh_derived_paths()
 
 
 def _snapshot_cache_files() -> list:
@@ -6124,6 +6632,9 @@ class UsageApp:
         self._collector_busy = None  # None | "start" | "stop" | "run" | "cookie"
         self._collector_started_epoch = None
         self._daily_target = None
+        self._base_ctx = ctx
+        self._view_wend_key = None
+        self._hist_combo_guard = False
         # Auto-refresh (snapshot signature watch; see the GUI header comment).
         self._snap_loaded_sig = None
         self._snap_pending_sig = None
@@ -6157,6 +6668,12 @@ class UsageApp:
         style.configure("Treeview", background=BG_PANEL, foreground=FG, fieldbackground=BG_PANEL, rowheight=24)
         style.configure("Treeview.Heading", background="#2f3440", foreground=FG, relief="flat")
         style.map("Treeview", background=[("selected", "#3d5a80")], foreground=[("selected", FG)])
+        style.configure("TCombobox", fieldbackground=BG_PANEL, background=BG_PANEL,
+                        foreground=FG, arrowcolor=FG)
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", BG_PANEL)],
+                  foreground=[("readonly", FG)],
+                  background=[("readonly", BG_PANEL)])
 
         # Scrollable body. No timers fetch data.
         outer = ttk.Frame(self.root)
@@ -6176,7 +6693,8 @@ class UsageApp:
 
         top = ttk.Frame(self.body)
         top.pack(fill="x", pady=(16, 4), **pad)
-        ttk.Label(top, text="Current usage", style="Title.TLabel").pack(side="left")
+        self.title_label = ttk.Label(top, text="Current usage", style="Title.TLabel")
+        self.title_label.pack(side="left")
         ttk.Button(top, text="Paste cookie", command=self.on_paste_cookie).pack(side="right", padx=(8, 0))
         self.refresh_btn = ttk.Button(top, text="Refresh", command=self.on_refresh)
         self.refresh_btn.pack(side="right")
@@ -6252,7 +6770,24 @@ class UsageApp:
         self.cache_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100)
         self.cache_note.pack(fill="x", **pad)
 
-        ttk.Label(self.body, text="This week's budget", style="Title.TLabel").pack(anchor="w", pady=(12, 2), **pad)
+        self.hist_row = ttk.Frame(self.body)
+        self.hist_row.pack(fill="x", pady=(12, 0), **pad)
+        self.hist_prev = ttk.Button(self.hist_row, text="Previous week", command=self.on_prev_week)
+        self.hist_prev.pack(side="left")
+        self.hist_this = ttk.Button(self.hist_row, text="This week", command=self.on_this_week)
+        self.hist_this.pack(side="left", padx=(8, 0))
+        self.hist_next = ttk.Button(self.hist_row, text="Next week", command=self.on_next_week)
+        self.hist_next.pack(side="left", padx=(8, 0))
+        self.hist_week = tk.StringVar(value="")
+        self.hist_combo = ttk.Combobox(self.hist_row, textvariable=self.hist_week, state="readonly",
+                                       width=36, font=("Segoe UI", 10))
+        self.hist_combo.pack(side="left", padx=(16, 0))
+        self.hist_combo.bind("<<ComboboxSelected>>", self.on_week_chosen)
+
+        self.week_title = ttk.Label(self.body, text="This week's budget", style="Title.TLabel")
+        self.week_title.pack(anchor="w", pady=(12, 2), **pad)
+        self.history_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100)
+        self.history_note.pack(fill="x", **pad)
         self.week_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100)
         self.week_note.pack(fill="x", **pad)
         # Big daily goal directly above the chart: "End today at <= X%" and "Now: Y%".
@@ -6269,7 +6804,8 @@ class UsageApp:
         self.week_host = ttk.Frame(self.body)
         self.week_host.pack(fill="x", pady=4, **pad)
 
-        ttk.Label(self.body, text="This week's models", style="Title.TLabel").pack(anchor="w", pady=(12, 2), **pad)
+        self.models_title = ttk.Label(self.body, text="This week's models", style="Title.TLabel")
+        self.models_title.pack(anchor="w", pady=(12, 2), **pad)
         self.models_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100)
         self.models_note.pack(fill="x", **pad)
         mcols = ("model", "product", "tokens", "share", "cost")
@@ -6397,6 +6933,96 @@ class UsageApp:
         wk = (ctx.get("week") or {}).get("week_pct")
         return float(wk) if wk is not None else None
 
+    def _week_list(self) -> list:
+        return list((self._base_ctx or self.ctx or {}).get("history_weeks") or [])
+
+    def _sync_history_nav(self, ctx: dict) -> None:
+        """Update Previous / This week / Next and the week dropdown from ctx."""
+        weeks = ctx.get("history_weeks") or self._week_list()
+        labels = [w["label"] for w in weeks]
+        self._hist_combo_guard = True
+        try:
+            self.hist_combo.configure(values=labels)
+            label = ctx.get("week_label") or ""
+            if label in labels:
+                self.hist_week.set(label)
+            elif labels:
+                self.hist_week.set(labels[0])
+            current_key = next((w["key"] for w in weeks if w.get("is_current")), None)
+            view_key = self._view_wend_key or current_key
+            keys = [w["key"] for w in weeks]
+            i = keys.index(view_key) if view_key in keys else 0
+            self.hist_prev.configure(state="normal" if i + 1 < len(keys) else "disabled")
+            self.hist_next.configure(state="normal" if i > 0 else "disabled")
+            this_state = "disabled" if ctx.get("view_is_current", True) else "normal"
+            self.hist_this.configure(state=this_state)
+        except Exception:
+            pass
+        finally:
+            self._hist_combo_guard = False
+        try:
+            self.week_title.configure(text=ctx.get("week_chart_title") or "This week's budget")
+            note = " ".join(x for x in ((ctx.get("history_banner") or ""), (ctx.get("history_note") or "")) if x)
+            self.history_note.configure(text=note)
+            if ctx.get("view_is_current", True):
+                self.models_title.configure(text="This week's models")
+            elif ctx.get("wstart") and ctx.get("wend"):
+                self.models_title.configure(text=f"Models for {week_range_label(ctx['wstart'], ctx['wend'])}")
+        except Exception:
+            pass
+
+    def _select_week(self, key: str | None) -> None:
+        self._view_wend_key = key
+        base = self._base_ctx or self.ctx
+        if not base:
+            return
+        try:
+            y = float(self.scroller.yview()[0])
+        except Exception:
+            y = None
+        self.populate(apply_history_view(base, key))
+        if y is not None:
+            try:
+                self.root.update_idletasks()
+                self.scroller.yview_moveto(y)
+            except Exception:
+                pass
+
+    def on_prev_week(self) -> None:
+        weeks = self._week_list()
+        keys = [w["key"] for w in weeks]
+        current_key = next((w["key"] for w in weeks if w.get("is_current")), None)
+        cur = self._view_wend_key or current_key
+        if cur not in keys:
+            return
+        i = keys.index(cur)
+        if i + 1 < len(keys):
+            self._select_week(keys[i + 1])
+
+    def on_next_week(self) -> None:
+        weeks = self._week_list()
+        keys = [w["key"] for w in weeks]
+        current_key = next((w["key"] for w in weeks if w.get("is_current")), None)
+        cur = self._view_wend_key or current_key
+        if cur not in keys:
+            return
+        i = keys.index(cur)
+        if i > 0:
+            self._select_week(keys[i - 1])
+
+    def on_this_week(self) -> None:
+        weeks = self._week_list()
+        current = next((w for w in weeks if w.get("is_current")), None)
+        self._select_week(current["key"] if current else None)
+
+    def on_week_chosen(self, _event=None) -> None:
+        if self._hist_combo_guard:
+            return
+        label = self.hist_week.get()
+        week = next((w for w in self._week_list() if w.get("label") == label), None)
+        if week:
+            self._select_week(week["key"])
+
     def _show_daily_target(self) -> None:
         """Fill the big goal line above the chart from self._daily_target (UI thread)."""
         tgt = self._daily_target
@@ -6428,7 +7054,7 @@ class UsageApp:
     def _tick_daily_target(self) -> None:
         """Once a minute: recompute today's goal from the week model; repaint only if it moved."""
         ctx = self.ctx or {}
-        if not ctx.get("wstart"):
+        if not ctx.get("wstart") or not ctx.get("view_is_current", True):
             return
         tgt = daily_end_target(ctx.get("week"))
         old = self._daily_target
@@ -6545,22 +7171,58 @@ class UsageApp:
         self._refreshed_at = made
         self._update_age_label()
         self._ensure_age_clock()
-        self.as_of.configure(text=f"Current usage, as of {et(made)}. Days start at the reset time. Reading data only; no Grok usage spent.")
-
-        if live.get("pct") is not None:
-            self.pct_label.configure(text=f"{live['pct']:.1f}% used")
-            plan = f" · {live['plan']}" if live.get("plan") else ""
-            self.sub_label.configure(
+        viewing_past = not ctx.get("view_is_current", True)
+        self._sync_history_nav(ctx)
+        if viewing_past:
+            self.title_label.configure(text="Past week")
+            try:
+                self.root.title(f"Grok Usage — {ctx.get('week_label') or 'past week'}")
+            except Exception:
+                pass
+            self.as_of.configure(
                 text=(
-                    f"{fmt_dollars(cents_to_dollars(live['used_cents']))} of "
-                    f"{fmt_dollars(cents_to_dollars(live['budget_cents']))}"
-                    f"{plan}  ·  Resets in {human_delta(model.get('reset_in_s') or 0)} "
-                    f"({et(ctx['wend'])})"
+                    f"Showing a past week. Collector last fetched {et(made)}. "
+                    "Days start at the reset time. Reading data only; no Grok usage spent."
                 )
             )
+            if live.get("pct") is not None:
+                self.pct_label.configure(text=f"{live['pct']:.1f}% used")
+                plan = f" · {live['plan']}" if live.get("plan") else ""
+                dollars = ""
+                if live.get("budget_cents"):
+                    dollars = (
+                        f"{fmt_dollars(cents_to_dollars(live['used_cents']))} of "
+                        f"{fmt_dollars(cents_to_dollars(live['budget_cents']))}{plan}  ·  "
+                    )
+                self.sub_label.configure(text=f"{dollars}Week ended {et(ctx['wend'])}")
+            else:
+                total = (ctx.get("token_stats") or {}).get("week_total") or ctx.get("week_total") or 0
+                self.pct_label.configure(text=f"{fmt_tokens(total)} tokens")
+                self.sub_label.configure(
+                    text=f"{et(ctx['wstart'])} to {et(ctx['wend'])}. Official weekly percent was not stored for this week."
+                )
         else:
-            self.pct_label.configure(text="Weekly limit unavailable")
-            self.sub_label.configure(text=f"This week: {et(ctx['wstart'])} to {et(ctx['wend'])}. {ctx.get('wnote') or ''}")
+            self.title_label.configure(text="Current usage")
+            try:
+                self.root.title("Grok Usage")
+            except Exception:
+                pass
+            self.as_of.configure(text=f"Current usage, as of {et(made)}. Days start at the reset time. Reading data only; no Grok usage spent.")
+
+            if live.get("pct") is not None:
+                self.pct_label.configure(text=f"{live['pct']:.1f}% used")
+                plan = f" · {live['plan']}" if live.get("plan") else ""
+                self.sub_label.configure(
+                    text=(
+                        f"{fmt_dollars(cents_to_dollars(live['used_cents']))} of "
+                        f"{fmt_dollars(cents_to_dollars(live['budget_cents']))}"
+                        f"{plan}  ·  Resets in {human_delta(model.get('reset_in_s') or 0)} "
+                        f"({et(ctx['wend'])})"
+                    )
+                )
+            else:
+                self.pct_label.configure(text="Weekly limit unavailable")
+                self.sub_label.configure(text=f"This week: {et(ctx['wstart'])} to {et(ctx['wend'])}. {ctx.get('wnote') or ''}")
 
         self._clear(self.legend)
         for item in model.get("legend") or []:
@@ -7142,7 +7804,8 @@ class UsageApp:
                 except Exception as ex:
                     crash_log(f"Writing output files failed: {type(ex).__name__}", ex)
             if ctx:
-                self.populate(ctx)
+                self._base_ctx = ctx
+                self.populate(apply_history_view(ctx, self._view_wend_key))
             if notify and ctx is not None:
                 try:
                     notify_done(bool(ctx.get("ok")), ctx.get("message") or "refresh finished")
@@ -7176,7 +7839,8 @@ class UsageApp:
                     y = float(self.scroller.yview()[0])
                 except Exception:
                     y = None
-                self.populate(ctx)
+                self._base_ctx = ctx
+                self.populate(apply_history_view(ctx, self._view_wend_key))
                 if y is not None:
                     try:
                         self.root.update_idletasks()
@@ -7700,6 +8364,9 @@ def parse_args() -> argparse.Namespace:
                     help="No-window check of the auto-refresh rules and snapshot signature, then exit.")
     ap.add_argument("--test-window-settings", action="store_true",
                     help="Hidden window size save/restore self-test, then exit. Use with --settings-file.")
+    ap.add_argument("--test-week-history", metavar="OUT_DIR",
+                    help="No-window check of past-week views against a usage store; write chart PNGs to OUT_DIR and exit.")
+    ap.add_argument("--store", help="SQLite usage store for --test-week-history (a copy is used; the file is not modified).")
     return ap.parse_args()
 
 
@@ -7739,6 +8406,17 @@ def main() -> int:
         except Exception as ex:
             log(f"Window size self-test failed: {type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}")
             return 1
+    if getattr(args, "test_week_history", None):
+        store = Path(args.store) if args.store else None
+        if store is None:
+            log("error: --test-week-history requires --store (path to a usage.sqlite copy)")
+            return 1
+        try:
+            ok, detail = self_test_week_history(store, Path(args.test_week_history))
+        except Exception as ex:
+            ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
+        log("Week history self-test: " + detail)
+        return 0 if ok else 1
     if args.setup_live:
         cfg = load_config()
         cfg.pop("live_skip", None)
