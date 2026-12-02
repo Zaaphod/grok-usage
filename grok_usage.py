@@ -2785,6 +2785,9 @@ def build_one_history_view(conn: sqlite3.Connection, week: dict, base: dict,
         f"Viewing {week_range_label(wstart, wend)}, a past week. "
         "Auto-refresh still updates this week in the background."
     )
+    tpd, dpd, od = build_daily_charts_for_week(
+        event_rows, wstart, wend, live=live, is_current=False,
+    )
     return {
         "live": live or {},
         "wstart": wstart,
@@ -2805,7 +2808,9 @@ def build_one_history_view(conn: sqlite3.Connection, week: dict, base: dict,
         "has_official_pct": official,
         "week_partial": bool(week.get("partial")),
         "products": products,
-        "ondemand_dollars": 0,
+        "tokens_per_day": tpd,
+        "dollars_per_day": dpd,
+        "ondemand_dollars": od,
     }
 
 
@@ -2856,8 +2861,6 @@ def apply_history_view(base_ctx: dict, key: str | None) -> dict:
     merged["history_weeks"] = weeks
     merged["history_views"] = ctx.get("history_views") or {}
     merged["made_at"] = ctx.get("made_at")
-    merged["tokens_per_day"] = ctx.get("tokens_per_day")
-    merged["dollars_per_day"] = ctx.get("dollars_per_day")
     merged["sources"] = ctx.get("sources")
     merged["ok"] = ctx.get("ok", True)
     merged["message"] = ctx.get("message")
@@ -4153,25 +4156,80 @@ def compute_dollars_per_day(tpd, live, wstart, wend, live_cost=None) -> dict:
     od_total = sum(r["ondemand"] for r in out_rows)
     start_l = out_rows[0]["label"] if out_rows else ""
     end_l = out_rows[-1]["label"] if out_rows else ""
-    note = (
-        f"Included $ for the current week ({et(wstart)} to {et(wend)}) is exact: "
-        "each product uses its own $/token from this week's usage-status $ and tokens. "
-        "Earlier days are estimated from those same per-product rates (hatched). "
-        "Same 24h reset-to-reset buckets as Tokens per day."
-    )
+    all_in_week = bool(rows_in) and all(wstart <= r["start"] < wend for r in rows_in)
+    range_text = week_range_label(wstart, wend)
+    if all_in_week:
+        if have_rates:
+            note = (
+                f"Included $ for {range_text} is exact: "
+                "each product uses its own $/token from this week's usage-status $ and tokens. "
+                "Same 24h reset-to-reset days as the week chart."
+            )
+        else:
+            note = (
+                f"Included dollars were not stored for {range_text}. "
+                "The token chart above is from stored billing events."
+            )
+        title = f"Dollars per day ({range_text})" if out_rows else "Dollars per day"
+    else:
+        note = (
+            f"Included $ for the current week ({et(wstart)} to {et(wend)}) is exact: "
+            "each product uses its own $/token from this week's usage-status $ and tokens. "
+            "Earlier days are estimated from those same per-product rates (hatched). "
+            "Same 24h reset-to-reset buckets as Tokens per day."
+        )
+        title = f"Dollars per day ({start_l} to {end_l})" if out_rows else "Dollars per day"
     if od_total:
         note += f" On-demand contractedCost ({fmt_dollars(od_total)} in this window) is stacked on top."
     return {
         "rows": out_rows,
         "note": note,
-        "title": f"Dollars per day ({start_l} to {end_l})" if out_rows else "Dollars per day",
+        "title": title,
         "exact_labels": exact_labels,
         "estimated_labels": est_labels,
         "week_tokens": week_tok,
         "used_dollars": used_d,
         "rates": rates,
         "ondemand_total": od_total,
+        "has_included": bool(have_rates),
+        "week_scoped": all_in_week,
     }
+
+
+
+def build_daily_charts_for_week(
+    event_rows, wstart, wend, live=None, live_tokens=None, live_cost=None,
+    *, is_current: bool = False,
+) -> tuple[dict, dict, float]:
+    """Tokens per day and Dollars per day for one reset-aligned week.
+
+    Uses the same 7 reset-to-reset days as the week chart (including empty
+    future days in the current week). Included $ is exact when that week has
+    official usage-status dollars; otherwise dollars are omitted rather than
+    invented from another week's rates.
+    """
+    buckets = week_buckets(wstart, wend)
+    tpd = dict(compute_tokens_per_day(event_rows, live_tokens, buckets) or {})
+    rng = week_range_label(wstart, wend)
+    heading = f"This week, {rng}" if is_current else rng
+    if tpd.get("rows"):
+        tpd["title"] = f"Tokens per day ({heading})"
+        base_note = tpd.get("note") or "reset-to-reset 24h days"
+        tpd["note"] = (
+            f"The same 7 reset-to-reset 24h days as the week chart, for {heading}. "
+            + base_note
+        )
+        tpd["week_scoped"] = True
+    official = bool(live and live.get("pct") is not None)
+    dpd = dict(compute_dollars_per_day(
+        tpd, live if official else None, wstart, wend, live_cost=live_cost,
+    ) or {})
+    if dpd.get("rows"):
+        dpd["title"] = f"Dollars per day ({heading})"
+    od = float(dpd.get("ondemand_total") or 0)
+    return tpd, dpd, od
+
+
 
 
 def chart_tokens_per_day(model: dict):
@@ -4412,7 +4470,7 @@ def build_html(ctx: dict) -> str:
         )
     od = ctx.get("ondemand_dollars")
     ondemand_html = (
-        f"<p class=note>On-demand cost (outside the weekly included usage) over this 30-day window: {fmt_dollars(od)}.</p>"
+        f"<p class=note>On-demand cost (outside the weekly included usage) in this week: {fmt_dollars(od)}.</p>"
         if od
         else ""
     )
@@ -4520,12 +4578,12 @@ small,.dim{{color:{FG_DIM}}}
 {models_html}
 <table><tr><th>Product</th><th>Tokens this week</th><th>Token share</th><th>Weekly included $</th><th>Share of weekly budget</th></tr>{''.join(rows)}</table>
 <h2>Tokens per day</h2>
-<p class=note>Each bar is one 24h day from the live reset time to the same time the next day (the same reset-to-reset days as This week's budget), for the last 30 of those days. Stacked by Grok Build, Grok Bot, Grok Chat and Cursor (each only when it has usage), and Other. Built from stored grok.com billing items when those are present, otherwise from query-daily-usage points assigned into the same buckets.</p>
+<p class=note>{e((ctx.get('tokens_per_day') or {}).get('note') or 'Each bar is one 24h reset-to-reset day, the same 7 days as the week chart, for the selected week. Stacked by Grok Build, Grok Bot, Grok Chat and Cursor (each only when it has usage), and Other.')}</p>
 {img_tag(ctx['png_daily']) if ctx.get('png_daily') else ''}
 {cache_html}
 {('<h2>Cached share of input per day</h2><p class=note>Percent of prompt-side tokens that were cached prompt tokens, for each reset-to-reset day that has a stored usage split. query-daily-usage totals are not used here; they do not break out cache.</p>' + img_tag(ctx['png_cached'])) if ctx.get('png_cached') else ''}
 <h2>Dollars per day</h2>
-<p class=note>{e((ctx.get('dollars_per_day') or {}).get('note') or 'Included $ uses each product\'s own $/token from this week\'s usage-status $ and tokens. Earlier days are estimated from those same per-product rates (hatched). On-demand contractedCost is stacked on top when present.')}</p>
+<p class=note>{e((ctx.get('dollars_per_day') or {}).get('note') or 'Included $ uses each product\'s own $/token from this week\'s usage-status $ and tokens, for the same 7 reset-to-reset days as the week chart. On-demand contractedCost is stacked on top when present.')}</p>
 {img_tag(ctx['png_dollars']) if ctx.get('png_dollars') else ''}
 <h2>Sources</h2><ul>{srcs}</ul>
 </body></html>"""
@@ -4815,7 +4873,7 @@ def render_summary_top(ctx: dict) -> bytes:
     if od:
         d.text(
             (8, y),
-            f"On-demand cost (outside the weekly included usage) over this 30-day window: {fmt_dollars(od)}.",
+            f"On-demand cost (outside the weekly included usage) in this week: {fmt_dollars(od)}.",
             fill=FG_DIM, font=font_tile_s or font_leg,
         )
         y += 22
@@ -5289,7 +5347,6 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
             session = None
 
     event_rows = []
-    event_rows_30 = []
     event_fetch_stats: dict = {}
     try:
         exp_bf = Path(args.csv) if getattr(args, "csv", None) else find_export()
@@ -5393,19 +5450,12 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
             if live_daily_ok:
                 upsert_daily_points(conn, live_tokens, live_included, live_cost)
             save_weekly_snapshot(conn, live, wstart, wend)
-            now_for_tpd = datetime.now(timezone.utc)
-            tpd_buckets = reset_day_buckets(wend, now=now_for_tpd, n=30)
-            tpd_start = tpd_buckets[0]["start"] if tpd_buckets else wstart
-            tpd_end = tpd_buckets[-1]["end"] if tpd_buckets else wend
-            event_rows_30 = events_in_window(conn, tpd_start, tpd_end)
-            event_rows = [ev for ev in event_rows_30 if wstart.timestamp() <= ev["event_epoch"] < wend.timestamp()]
+            event_rows = events_in_window(conn, wstart, wend)
             conn.commit()
     except Exception as ex:
         log(f"  usage store write failed: {type(ex).__name__}")
         crash_log("usage store write failed", ex)
         event_rows = []
-        event_rows_30 = []
-        tpd_buckets = reset_day_buckets(wend, n=30)
     split_tokens: dict = defaultdict(float)
     week_token_by: dict = defaultdict(float)
     week_included_by: dict = defaultdict(float)
@@ -5472,14 +5522,15 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
             + (model_breakdown.get("note") or "Build events included when they carry a model"),
         ))
 
-    if "tpd_buckets" not in locals() or not tpd_buckets:
-        tpd_buckets = reset_day_buckets(wend, now=datetime.now(timezone.utc), n=30)
-    tokens_per_day = compute_tokens_per_day(
-        event_rows_30, live_tokens if live_daily_ok else None, tpd_buckets,
+    tokens_per_day, dollars_per_day, ondemand_dollars = build_daily_charts_for_week(
+        event_rows, wstart, wend, live=live,
+        live_tokens=live_tokens if live_daily_ok else None,
+        live_cost=live_cost if live_daily_ok else None,
+        is_current=True,
     )
+    tpd_buckets = week_buckets(wstart, wend)
     if tokens_per_day.get("rows"):
-        sources.append(("Tokens per day", tokens_per_day.get("note") or "last 30 reset-to-reset days"))
-    ondemand_dollars = compute_ondemand_dollars(live_cost if live_daily_ok else None)
+        sources.append(("Tokens per day", tokens_per_day.get("note") or "this week's reset-to-reset days"))
     if ondemand_dollars:
         sources.append((
             "On-demand cost",
@@ -5489,16 +5540,10 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
     token_efficiency = compute_token_efficiency(live, token_stats)
     if token_efficiency.get("line") or token_efficiency.get("price_lines"):
         sources.append(("Price per token", token_efficiency.get("line") or ""))
-    dollars_per_day = compute_dollars_per_day(
-        tokens_per_day, live, wstart, wend,
-        live_cost=live_cost if live_daily_ok else None,
-    )
-    if dollars_per_day.get("rows"):
+    if dollars_per_day.get("has_included") or dollars_per_day.get("ondemand_total"):
         sources.append(("Dollars per day", dollars_per_day.get("note") or ""))
     cache_stats = compute_cache_stats(
-        event_rows_30 if event_rows_30 else event_rows,
-        wstart, wend,
-        tpd_buckets,
+        event_rows, wstart, wend, tpd_buckets,
     )
     if cache_stats.get("products"):
         sources.append(("Cached input this week", cache_stats.get("note") or ""))
@@ -5667,7 +5712,7 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
         if dollars_per_day.get("ondemand_total"):
             log(f"  on-demand on top: {fmt_dollars(dollars_per_day['ondemand_total'])}")
     if ondemand_dollars:
-        log(f"On-demand cost (30-day window): {fmt_dollars(ondemand_dollars)}")
+        log(f"On-demand cost (this week): {fmt_dollars(ondemand_dollars)}")
     if banner:
         log("")
         log("BANNER: " + banner)
@@ -5907,7 +5952,7 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
         written: list[str] = []
 
         def render(week: dict, tag: str) -> dict:
-            view = apply_history_view(ctx, week["key"]) if not week.get("is_current") else apply_history_view(ctx, week["key"])
+            view = apply_history_view(ctx, week["key"])
             model = dict(view.get("week") or {})
             if not model.get("buckets"):
                 raise RuntimeError(f"no week model for {week['label']}")
@@ -5923,13 +5968,50 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
             if not dest.is_file() or dest.stat().st_size < 1000:
                 raise RuntimeError(f"chart PNG was not written: {dest}")
             written.append(dest.name)
+            tpd = view.get("tokens_per_day") or {}
+            trows = tpd.get("rows") or []
+            if len(trows) != 7:
+                raise RuntimeError(f"{tag}: expected 7 Tokens per day bars, got {len(trows)}")
+            if not tpd.get("week_scoped"):
+                raise RuntimeError(f"{tag}: Tokens per day was not scoped to the selected week")
+            fig = chart_tokens_per_day(tpd)
+            dest = out_dir / f"week-history-{tag}-tokens-per-day.png"
+            dest.write_bytes(fig_to_png(fig))
+            try:
+                plt.close(fig)
+            except Exception:
+                pass
+            if not dest.is_file() or dest.stat().st_size < 1000:
+                raise RuntimeError(f"chart PNG was not written: {dest}")
+            written.append(dest.name)
+            dpd = view.get("dollars_per_day") or {}
+            if dpd.get("has_included") or dpd.get("ondemand_total"):
+                fig = chart_dollars_per_day(dpd)
+                dest = out_dir / f"week-history-{tag}-dollars-per-day.png"
+                dest.write_bytes(fig_to_png(fig))
+                try:
+                    plt.close(fig)
+                except Exception:
+                    pass
+                if not dest.is_file() or dest.stat().st_size < 1000:
+                    raise RuntimeError(f"chart PNG was not written: {dest}")
+                written.append(dest.name)
             return view
 
-        render(current[0], "current")
+        current_view = render(current[0], "current")
+        ctitle = (current_view.get("tokens_per_day") or {}).get("title") or ""
+        if "This week" not in ctitle:
+            return False, f"This week tokens title was {ctitle!r}"
+        if not (current_view.get("dollars_per_day") or {}).get("has_included"):
+            return False, "This week missing included dollars per day"
         official_past = [w for w in past if w.get("has_official_pct")]
         token_past = [w for w in past if not w.get("has_official_pct")]
         if official_past:
             view = render(official_past[0], "official-pct")
+            if not (view.get("dollars_per_day") or {}).get("has_included"):
+                return False, "official past week missing included dollars per day"
+            if not any(r.get("included") for r in (view.get("dollars_per_day") or {}).get("rows") or []):
+                return False, "official past week dollars per day were all zero"
             if not view.get("has_official_pct"):
                 return False, "official past week lost its percent"
             if view.get("view_is_current"):
@@ -5938,6 +6020,8 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
                 return False, "completed past week still has a today index"
         if token_past:
             view = render(token_past[0], "tokens-only")
+            if (view.get("dollars_per_day") or {}).get("has_included"):
+                return False, "token-only week unexpectedly has included dollars"
             if (view.get("week") or {}).get("y_unit") != "tokens":
                 return False, "token-only week was not drawn in tokens"
             if not view.get("history_note"):
@@ -7326,7 +7410,7 @@ class UsageApp:
         self.allowance_note.configure(text=eff.get("note") or "")
         self.ondemand_note.configure(
             text=(
-                f"On-demand cost (outside the weekly included usage) over this 30-day window: {fmt_dollars(od)}."
+                f"On-demand cost (outside the weekly included usage) in this week: {fmt_dollars(od)}."
                 if od else ""
             )
         )
@@ -7406,7 +7490,7 @@ class UsageApp:
                 "days": cache.get("days") or [],
             }), self.daily_host)
         dpd = ctx.get("dollars_per_day") or {}
-        if dpd.get("rows"):
+        if dpd.get("has_included") or dpd.get("ondemand_total"):
             self._draw_fig(chart_dollars_per_day(dpd), self.daily_host)
 
         for item in self.tree.get_children():
