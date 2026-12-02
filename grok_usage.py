@@ -3106,35 +3106,138 @@ def compute_model_breakdown(event_rows, wstart: datetime, wend: datetime, week_t
     }
 
 
-def week_included_card(live: dict | None, model: dict | None = None) -> dict | None:
-    """Numbers for the grok.com-style Weekly included usage card, from live usage-status."""
+def week_included_card(live: dict | None, model: dict | None = None,
+                       wend=None) -> dict:
+    """Numbers for the grok.com-style Weekly included usage card.
+
+    Always returns a card. When official weekly percent and dollars were not
+    stored for the selected week, recorded is False and labels say
+    "not recorded" instead of inventing figures from another week.
+    """
     live = live or {}
     model = model or {}
     budget = float(live.get("budget_cents") or model.get("budget_cents") or 0)
-    if not budget:
-        return None
     used_pct = model.get("week_pct")
     if used_pct is None:
-        used_pct = live.get("pct") or 0.0
+        used_pct = live.get("pct")
+    recorded = bool(budget and used_pct is not None)
+
+    def _ended_label(dt: datetime) -> str:
+        local = dt.astimezone(TZ)
+        return f"{local.strftime('%b')} {local.day}"
+
+    resets_label = ""
+    raw = live.get("resets_at")
+    dt = _parse_ts(raw) if raw else None
+    if recorded and dt is not None:
+        # Same wording as before for a known official reset time.
+        resets_label = f"Resets {_ended_label(dt)}"
+        if dt <= datetime.now(timezone.utc) + timedelta(seconds=1):
+            resets_label = f"Week ended {_ended_label(dt)}"
+    elif wend is not None:
+        wt = wend if isinstance(wend, datetime) else _parse_ts(wend)
+        if wt is not None:
+            resets_label = f"Week ended {_ended_label(wt)}"
+
+    if not recorded:
+        return {
+            "recorded": False,
+            "used_pct": None,
+            "used_pct_label": "not recorded",
+            "used_sub": "Official weekly percent and dollars were not recorded for this week.",
+            "build_pct": 0.0,
+            "bot_pct": 0.0,
+            "build_label": "Grok Build not recorded",
+            "bot_label": "Grok Bot not recorded",
+            "resets_label": resets_label,
+            "dollar_label": "not recorded",
+        }
     used_pct = float(used_pct or 0)
+    used_cents = float(live.get("used_cents") or 0)
     by = live.get("by_product_cents") or {}
     build_pct = 100.0 * float(by.get("grok-build") or 0) / budget
     bot_pct = 100.0 * float(by.get("grok-bot") or 0) / budget
-    resets_label = ""
-    raw = live.get("resets_at")
-    if raw:
-        dt = _parse_ts(raw)
-        if dt is not None:
-            resets_label = f"Resets {dt.astimezone(TZ).strftime('%b')} {dt.astimezone(TZ).day}"
     return {
+        "recorded": True,
         "used_pct": used_pct,
         "used_pct_label": f"{used_pct:.1f}% used",
+        "used_sub": "",
         "build_pct": build_pct,
         "bot_pct": bot_pct,
         "build_label": f"Grok Build {build_pct:.0f}%",
         "bot_label": f"Grok Bot {bot_pct:.0f}%",
         "resets_label": resets_label,
+        "dollar_label": f"{fmt_dollars(cents_to_dollars(used_cents))} of {fmt_dollars(cents_to_dollars(budget))}",
     }
+
+
+def render_week_included_card(card: dict | None, width: int = 1100) -> bytes:
+    """Headless PNG of the Weekly included usage card, including a not-recorded state."""
+    from PIL import Image, ImageDraw
+    card = card or week_included_card({}, {})
+    recorded = card.get("recorded", True)
+    h = 200 if not recorded else 180
+    w = max(int(width), 400)
+    im = Image.new("RGB", (w, h), BG)
+    d = ImageDraw.Draw(im)
+    font_title = _summary_font(16, True) or _summary_font(16)
+    font_big = _summary_font(36, True) or _summary_font(36)
+    font_used = _summary_font(24)
+    font_leg = _summary_font(16)
+    font_note = _summary_font(13) or font_leg
+
+    def text_w(text, font):
+        if font is None:
+            return 8 * len(text or "")
+        try:
+            return int(d.textlength(text, font=font))
+        except Exception:
+            box = d.textbbox((0, 0), text or "", font=font)
+            return box[2] - box[0]
+
+    x0, y0, x1, y1 = 0, 0, w, h
+    d.rounded_rectangle([x0, y0, x1 - 1, y1 - 1], radius=14, fill=WEEK_CARD_BG)
+    d.text((x0 + 20, y0 + 16), "Weekly included usage", fill=WEEK_CARD_TITLE, font=font_title)
+    if not recorded:
+        d.text((x0 + 20, y0 + 44), "not recorded", fill=WEEK_CARD_BIG, font=font_big)
+        d.text(
+            (x0 + 20, y0 + 92),
+            card.get("used_sub") or "Official weekly percent and dollars were not recorded for this week.",
+            fill=WEEK_CARD_USED, font=font_note,
+        )
+        bar_y = y0 + 120
+    else:
+        num, _, rest = (card.get("used_pct_label") or "0% used").partition(" ")
+        d.text((x0 + 20, y0 + 44), num, fill=WEEK_CARD_BIG, font=font_big)
+        d.text((x0 + 20 + text_w(num, font_big) + 8, y0 + 56), rest or "used", fill=WEEK_CARD_USED, font=font_used)
+        if card.get("dollar_label"):
+            d.text((x0 + 20, y0 + 88), card["dollar_label"], fill=WEEK_CARD_USED, font=font_note)
+        bar_y = y0 + 114
+    bar_x0, bar_x1 = x0 + 20, x1 - 20
+    bar_w = bar_x1 - bar_x0
+    d.rounded_rectangle([bar_x0, bar_y, bar_x1, bar_y + 6], radius=3, fill=WEEK_CARD_REMAIN)
+    if recorded:
+        bx = bar_x0
+        bw = bar_w * max(card.get("build_pct") or 0, 0) / 100.0
+        ow = bar_w * max(card.get("bot_pct") or 0, 0) / 100.0
+        if bw > 0:
+            d.rectangle([bx, bar_y, bx + bw, bar_y + 6], fill=WEEK_CARD_TEAL)
+            bx += bw
+        if ow > 0:
+            d.rectangle([bx, bar_y, bx + ow, bar_y + 6], fill=WEEK_CARD_ORANGE)
+    foot = bar_y + 20
+    lx = x0 + 20
+    for color, label in ((WEEK_CARD_TEAL, card.get("build_label") or ""),
+                         (WEEK_CARD_ORANGE, card.get("bot_label") or "")):
+        d.ellipse([lx, foot + 5, lx + 8, foot + 13], fill=color)
+        d.text((lx + 14, foot), label, fill=WEEK_CARD_LEGEND, font=font_leg)
+        lx += 14 + text_w(label, font_leg) + 22
+    if card.get("resets_label"):
+        rw = text_w(card["resets_label"], font_leg)
+        d.text((x1 - 20 - rw, foot), card["resets_label"], fill=WEEK_CARD_RESETS, font=font_leg)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    return buf.getvalue()
 
 
 def compute_week_token_stats(event_rows, api_tokens, wstart: datetime, wend: datetime,
@@ -4422,22 +4525,27 @@ def build_html(ctx: dict) -> str:
             f"<div><h3>Time left in today's 24h</h3><b>{e(human_delta(model.get('time_left_s') or 0))}</b>"
             + f"<s>until {e(et(model['today_end'])) if model.get('today_end') else ''}</s></div>",
         ]) + "</div>"
-        card = week_included_card(live, model)
-        if card:
-            card_html = (
-                "<div class=weekly-card>"
-                "<div class=wc-title>Weekly included usage</div>"
-                f"<div class=wc-big>{e(card['used_pct_label'].split(' ',1)[0])} <span>used</span></div>"
-                "<div class=wc-bar>"
-                f"<i class=build style='width:{card['build_pct']:.3f}%'></i>"
-                f"<i class=bot style='width:{card['bot_pct']:.3f}%'></i>"
-                "</div>"
-                "<div class=wc-foot>"
-                f"<span><i class=dot build></i> {e(card['build_label'])}</span>"
-                f"<span><i class=dot bot></i> {e(card['bot_label'])}</span>"
-                + (f"<span class=resets>{e(card['resets_label'])}</span>" if card.get("resets_label") else "")
-                + "</div></div>"
-            )
+        card = week_included_card(live, model, wend=ctx.get("wend"))
+        if card.get("recorded"):
+            big = f"{e(card['used_pct_label'].split(' ',1)[0])} <span>used</span>"
+            if card.get("dollar_label"):
+                big += f"<div class=wc-sub>{e(card['dollar_label'])}</div>"
+        else:
+            big = f"{e(card['used_pct_label'])}<div class=wc-sub>{e(card.get('used_sub') or '')}</div>"
+        card_html = (
+            "<div class=weekly-card>"
+            "<div class=wc-title>Weekly included usage</div>"
+            f"<div class=wc-big>{big}</div>"
+            "<div class=wc-bar>"
+            f"<i class=build style='width:{(card.get('build_pct') or 0):.3f}%'></i>"
+            f"<i class=bot style='width:{(card.get('bot_pct') or 0):.3f}%'></i>"
+            "</div>"
+            "<div class=wc-foot>"
+            f"<span><i class=dot build></i> {e(card['build_label'])}</span>"
+            f"<span><i class=dot bot></i> {e(card['bot_label'])}</span>"
+            + (f"<span class=resets>{e(card['resets_label'])}</span>" if card.get("resets_label") else "")
+            + "</div></div>"
+        )
     week_total = ctx.get("week_total") or 1
     rows = []
     for p, t in ctx.get("split") or []:
@@ -4679,7 +4787,7 @@ def render_top_boxes(ctx: dict) -> bytes:
     from PIL import Image, ImageDraw
     live = ctx.get("live") or {}
     model = ctx.get("week") or {}
-    card = week_included_card(live, model)
+    card = week_included_card(live, model, wend=ctx.get("wend"))
     eff = ctx.get("token_efficiency") or {}
     boxes = eff.get("boxes") or price_rate_boxes(live, eff)
     nrows = (len(boxes) + 2) // 3 if boxes else 0
@@ -4754,7 +4862,7 @@ def render_summary_top(ctx: dict) -> bytes:
     live = ctx.get("live") or {}
     model = ctx.get("week") or {}
     ts = ctx.get("token_stats") or {}
-    card = week_included_card(live, model)
+    card = week_included_card(live, model, wend=ctx.get("wend"))
     od = ctx.get("ondemand_dollars") or 0
     eff = ctx.get("token_efficiency") or {}
     od_h = 26 if od else 0
@@ -5968,6 +6076,13 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
             if not dest.is_file() or dest.stat().st_size < 1000:
                 raise RuntimeError(f"chart PNG was not written: {dest}")
             written.append(dest.name)
+            card = week_included_card(view.get("live"), view.get("week"), wend=view.get("wend"))
+            dest = out_dir / f"week-history-{tag}-included-card.png"
+            dest.write_bytes(render_week_included_card(card))
+            if not dest.is_file() or dest.stat().st_size < 500:
+                raise RuntimeError(f"included-card PNG was not written: {dest}")
+            written.append(dest.name)
+            view["_included_card"] = card
             tpd = view.get("tokens_per_day") or {}
             trows = tpd.get("rows") or []
             if len(trows) != 7:
@@ -6004,12 +6119,16 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
             return False, f"This week tokens title was {ctitle!r}"
         if not (current_view.get("dollars_per_day") or {}).get("has_included"):
             return False, "This week missing included dollars per day"
+        if not (current_view.get("_included_card") or {}).get("recorded"):
+            return False, "This week included-usage card missing official figures"
         official_past = [w for w in past if w.get("has_official_pct")]
         token_past = [w for w in past if not w.get("has_official_pct")]
         if official_past:
             view = render(official_past[0], "official-pct")
             if not (view.get("dollars_per_day") or {}).get("has_included"):
                 return False, "official past week missing included dollars per day"
+            if not (view.get("_included_card") or {}).get("recorded"):
+                return False, "official past week included-usage card missing official figures"
             if not any(r.get("included") for r in (view.get("dollars_per_day") or {}).get("rows") or []):
                 return False, "official past week dollars per day were all zero"
             if not view.get("has_official_pct"):
@@ -6022,6 +6141,9 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
             view = render(token_past[0], "tokens-only")
             if (view.get("dollars_per_day") or {}).get("has_included"):
                 return False, "token-only week unexpectedly has included dollars"
+            card = view.get("_included_card") or {}
+            if card.get("recorded") is not False or "not recorded" not in (card.get("used_pct_label") or ""):
+                return False, "token-only week included-usage card should say not recorded"
             if (view.get("week") or {}).get("y_unit") != "tokens":
                 return False, "token-only week was not drawn in tokens"
             if not view.get("history_note"):
@@ -6934,6 +7056,7 @@ class UsageApp:
         self.tree.bind("<ButtonRelease-1>", lambda e: self._schedule_save_settings())
         self.root.after_idle(self._restore_window_settings)
 
+        self._capture_pack_opts()
         if ctx:
             self.populate(ctx)
             self._hide_progress()
@@ -6953,6 +7076,46 @@ class UsageApp:
     def _clear(self, frame):
         for w in frame.winfo_children():
             w.destroy()
+
+    def _capture_pack_opts(self) -> None:
+        """Remember pack options so optional sections can be hidden and restored in order."""
+        self._pack_opts = {}
+        for w in self.body.pack_slaves():
+            info = w.pack_info()
+            self._pack_opts[w] = {k: v for k, v in info.items() if k != "in"}
+        # banner_frame is packed only when a banner is present
+        if self.banner_frame not in self._pack_opts:
+            self._pack_opts[self.banner_frame] = {"fill": "x", "padx": 20, "pady": (6, 6)}
+
+    def _repack_optional(self, visible: dict) -> None:
+        """Show or hide optional sections without leaving a blank gap, keeping order."""
+        order = [
+            self.legend, self.banner_frame, self.week_card,
+            self.rate_tiles, self.price_ratio, self.allowance_note,
+            self.tiles, self.ondemand_note,
+            self.cache_title, self.cache_tiles, self.cache_note,
+            self.hist_row, self.week_title, self.history_note, self.week_note,
+            self.target_row, self.week_host,
+            self.models_title, self.models_note, self.model_tree, self.tree,
+            self.daily_host, self.sources_label,
+        ]
+        prev = self.sub_label
+        for w in order:
+            show = visible.get(w, True)
+            try:
+                if w.winfo_manager() == "pack":
+                    w.pack_forget()
+            except Exception:
+                pass
+            if not show:
+                continue
+            kw = dict(self._pack_opts.get(w) or {"fill": "x", "padx": 20})
+            kw["after"] = prev
+            try:
+                w.pack(**kw)
+                prev = w
+            except Exception:
+                pass
 
     def _card(self, parent, title, value, sub, wraplength=320):
         f = ttk.Frame(parent, style="Card.TFrame", padding=12)
@@ -7171,8 +7334,12 @@ class UsageApp:
         c = self.week_card
         width = max(int(width), 400)
         pad_x, pad_y = 20, 16
-        has_goal = info.get("target_pct") is not None
-        height = 188 if has_goal else 168
+        recorded = info.get("recorded", True)
+        has_goal = bool(recorded and info.get("target_pct") is not None)
+        if not recorded:
+            height = 200
+        else:
+            height = 200 if has_goal else 188
         c.configure(height=height, bg=BG)
         c.delete("all")
         r = 14
@@ -7186,17 +7353,32 @@ class UsageApp:
         c.create_rectangle(x1, y1 + r, x2, y2 - r, fill=WEEK_CARD_BG, outline=WEEK_CARD_BG)
         c.create_text(pad_x, pad_y + 2, anchor="nw", text="Weekly included usage",
                       fill=WEEK_CARD_TITLE, font=("Segoe UI", 10, "bold"))
-        used = info.get("used_pct_label") or "0% used"
-        num, _, rest = used.partition(" ")
-        try:
-            tmp = c.create_text(pad_x, 42, anchor="nw", text=num, fill=WEEK_CARD_BIG, font=("Segoe UI", 22, "bold"))
-            bbox = c.bbox(tmp)
-            used_x = (bbox[2] + 8) if bbox else pad_x + 70
-        except Exception:
-            used_x = pad_x + 70
-        c.create_text(used_x, 50, anchor="nw", text=rest or "used",
-                      fill=WEEK_CARD_USED, font=("Segoe UI", 16))
-        bar_y, bar_h = 96, 6
+        recorded = info.get("recorded", True)
+        if not recorded:
+            c.create_text(pad_x, 42, anchor="nw", text="not recorded",
+                          fill=WEEK_CARD_BIG, font=("Segoe UI", 22, "bold"))
+            c.create_text(
+                pad_x, 74, anchor="nw",
+                text=info.get("used_sub") or "Official weekly percent and dollars were not recorded for this week.",
+                fill=WEEK_CARD_USED, font=("Segoe UI", 11),
+            )
+            bar_y, bar_h = 108, 6
+            has_goal = False
+        else:
+            used = info.get("used_pct_label") or "0% used"
+            num, _, rest = used.partition(" ")
+            try:
+                tmp = c.create_text(pad_x, 42, anchor="nw", text=num, fill=WEEK_CARD_BIG, font=("Segoe UI", 22, "bold"))
+                bbox = c.bbox(tmp)
+                used_x = (bbox[2] + 8) if bbox else pad_x + 70
+            except Exception:
+                used_x = pad_x + 70
+            c.create_text(used_x, 50, anchor="nw", text=rest or "used",
+                          fill=WEEK_CARD_USED, font=("Segoe UI", 16))
+            if info.get("dollar_label"):
+                c.create_text(pad_x, 74, anchor="nw", text=info["dollar_label"],
+                              fill=WEEK_CARD_USED, font=("Segoe UI", 11))
+            bar_y, bar_h = 102, 6
         bar_x1, bar_x2 = pad_x, width - pad_x
         bar_w = max(bar_x2 - bar_x1, 1)
         # remainder track, then build and bot
@@ -7324,25 +7506,19 @@ class UsageApp:
 
         if ctx.get("banner"):
             self.banner_label.configure(text=ctx["banner"])
-            if not self.banner_frame.winfo_manager():
-                self.banner_frame.pack(fill="x", padx=20, pady=(6, 6), after=self.legend)
         else:
-            self.banner_frame.pack_forget()
+            self.banner_label.configure(text="")
 
         self._clear(self.tiles)
-        card_info = week_included_card(live, model)
-        self._daily_target = daily_end_target(model)
-        if card_info and self._daily_target:
+        card_info = week_included_card(live, model, wend=ctx.get("wend"))
+        self._daily_target = daily_end_target(model) if not viewing_past else None
+        if card_info.get("recorded") and self._daily_target:
             card_info["target_pct"] = self._daily_target["pct"]
             card_info["target_label"] = self._daily_target["short"]
         self._week_card_info = card_info
         self._show_daily_target()
-        if card_info:
-            self.week_card.update_idletasks()
-            self._paint_week_card(card_info, max(self.week_card.winfo_width(), 400))
-        else:
-            self.week_card.delete("all")
-            self.week_card.configure(height=0)
+        self.week_card.update_idletasks()
+        self._paint_week_card(card_info, max(self.week_card.winfo_width(), 400))
         if live.get("budget_cents"):
             used_d = cents_to_dollars(live["used_cents"])
             bud_d = cents_to_dollars(live["budget_cents"])
@@ -7506,6 +7682,35 @@ class UsageApp:
         draw_s = time.perf_counter() - t0
         (ctx.setdefault("timings", {}))["drawing charts"] = draw_s
         log(f"  drawing charts {draw_s:.2f}s")
+        recorded = bool((self._week_card_info or {}).get("recorded"))
+        has_models = bool(mrows or (mb.get("note") if (ctx.get("model_breakdown") or {}) else None))
+        has_split = bool(ctx.get("split"))
+        hist_note = " ".join(x for x in ((ctx.get("history_banner") or ""), (ctx.get("history_note") or "")) if x)
+        self._repack_optional({
+            self.legend: bool(model.get("legend")),
+            self.banner_frame: bool(ctx.get("banner")),
+            self.week_card: True,
+            self.rate_tiles: bool(recorded and boxes),
+            self.price_ratio: bool(recorded and eff.get("price_ratio")),
+            self.allowance_note: bool(recorded and eff.get("note")),
+            self.tiles: bool(recorded and live.get("budget_cents")),
+            self.ondemand_note: bool(od),
+            self.cache_title: bool(cache_rows),
+            self.cache_tiles: bool(cache_rows),
+            self.cache_note: bool(cache_rows and note_bits),
+            self.hist_row: True,
+            self.week_title: True,
+            self.history_note: bool(hist_note),
+            self.week_note: bool((self.week_note.cget("text") or "").strip()),
+            self.target_row: bool(self._daily_target) and not viewing_past,
+            self.week_host: bool(model.get("buckets")),
+            self.models_title: has_models,
+            self.models_note: bool(has_models and mb.get("note")),
+            self.model_tree: has_models,
+            self.tree: has_split,
+            self.daily_host: True,
+            self.sources_label: bool(ctx.get("sources")),
+        })
         self.root.update_idletasks()
         # Chart packing can reset Tk's geometry to the startup default unless
         # the saved size is applied again after the first draw.
