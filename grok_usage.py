@@ -2788,6 +2788,10 @@ def build_one_history_view(conn: sqlite3.Connection, week: dict, base: dict,
     tpd, dpd, od = build_daily_charts_for_week(
         event_rows, wstart, wend, live=live, is_current=False,
     )
+    extra_usage = compute_extra_usage(event_rows, od)
+    if not od:
+        od = extra_usage["ondemand_dollars"]
+        extra_usage["total_dollars"] = od
     return {
         "live": live or {},
         "wstart": wstart,
@@ -2811,6 +2815,7 @@ def build_one_history_view(conn: sqlite3.Connection, week: dict, base: dict,
         "tokens_per_day": tpd,
         "dollars_per_day": dpd,
         "ondemand_dollars": od,
+        "extra_usage": extra_usage,
     }
 
 
@@ -3250,8 +3255,8 @@ def estimate_included_usage(token_stats, calibration) -> dict | None:
     if not rates or budget_cents <= 0:
         return None
     ts = token_stats or {}
-    by = dict(ts.get("by_product") or {})
-    if not by:
+    by = dict(ts["included_by_product"] if ts.get("included_by_product") is not None else (ts.get("by_product") or {}))
+    if not by and ts.get("included_by_product") is None:
         if ts.get("build"):
             by["grok-build"] = float(ts.get("build") or 0)
         if ts.get("bot"):
@@ -3583,6 +3588,10 @@ def compute_week_token_stats(event_rows, api_tokens, wstart: datetime, wend: dat
         d += timedelta(days=1)
 
     by_week: dict[str, float] = defaultdict(float)
+    # Same, but only events that draw from the weekly included allowance (not
+    # credits / paid on-demand). Price per token and estimates use this one.
+    by_included: dict[str, float] = defaultdict(float)
+    extra_api_build = 0.0
     # Events in the week, but skip Build events on days already counted from the API.
     for ev in evs:
         if not in_span(ev["_epoch"], wstart, wend):
@@ -3591,10 +3600,16 @@ def compute_week_token_stats(event_rows, api_tokens, wstart: datetime, wend: dat
         if prod == "grok-build" and api_build_days:
             ts = datetime.fromtimestamp(ev["_epoch"], tz=timezone.utc).astimezone(TZ)
             if ts.date().isoformat() in api_build_days:
+                if not counts_against_included(ev):
+                    extra_api_build += ev["_tokens"]
                 continue
         by_week[prod] += ev["_tokens"]
+        if counts_against_included(ev):
+            by_included[prod] += ev["_tokens"]
     if api_build_tokens:
         by_week["grok-build"] = by_week.get("grok-build", 0.0) + api_build_tokens
+        by_included["grok-build"] = max(
+            0.0, by_included.get("grok-build", 0.0) + api_build_tokens - extra_api_build)
 
     by_today: dict[str, float] = defaultdict(float)
     t0, t1 = today_start, today_end or now
@@ -3637,11 +3652,38 @@ def compute_week_token_stats(event_rows, api_tokens, wstart: datetime, wend: dat
         "today_build": float(by_today.get("grok-build") or 0),
         "today_bot": float(by_today.get("grok-bot") or 0),
         "by_product": dict(by_week),
+        "included_by_product": dict(by_included),
         "source": source,
         "days30": days30,
         "days30_note": days30_note,
         "api_build_days": sorted(api_build_days),
     }
+
+
+# Billing-event usage types that are NOT drawn from the weekly included allowance.
+# "free" is free; "credits" is the credit pool and "on_demand" is paid extra usage.
+# Both of those carry a dollar cost (or none) of their own and must never be used
+# as weights for the weekly included percent: once the allowance hits 100% every
+# later event is one of these, and a cost weight made the whole week land in the
+# one day that had paid events (fixed 2026-12-07).
+NON_INCLUDED_USAGE_TYPES = ("free", "credits", "on_demand")
+
+
+def event_usage_type(ev) -> str:
+    """Lower-case usage_type of a billing event (sqlite Row or dict)."""
+    try:
+        v = ev["usage_type"]
+    except (KeyError, IndexError, TypeError):
+        try:
+            v = ev.get("usage_type")
+        except AttributeError:
+            v = None
+    return (v or "").lower()
+
+
+def counts_against_included(ev) -> bool:
+    """True when the event draws from the weekly included allowance."""
+    return event_usage_type(ev) not in NON_INCLUDED_USAGE_TYPES
 
 
 def build_week_model(live, buckets, token_by, included_by, products, now: datetime,
@@ -3671,6 +3713,10 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         for ev in event_rows:
             ut = (ev["usage_type"] or "").lower()
             if ut == "free":
+                continue
+            # Weekly-percent mode: only events that draw from the included
+            # allowance carry weight. Token mode shows every token used.
+            if unit != "tokens" and ut in NON_INCLUDED_USAGE_TYPES:
                 continue
             ts = _parse_ts(ev["event_time"]) or (datetime.fromtimestamp(ev["event_epoch"], tz=timezone.utc) if ev["event_epoch"] else None)
             if ts is None:
@@ -3867,6 +3913,7 @@ def build_week_model(live, buckets, token_by, included_by, products, now: dateti
         "event_stats": event_stats if not estimated else event_stats,
         "y_unit": unit,
         "week_complete": bool(week_complete),
+        "no_usage": not any(totals),
     }
 
 
@@ -4237,7 +4284,8 @@ def reset_day_buckets(wend: datetime, now: datetime | None = None, n: int = 30) 
     return buckets
 
 
-def compute_tokens_per_day(event_rows, live_tokens, buckets: list[dict]) -> dict:
+def compute_tokens_per_day(event_rows, live_tokens, buckets: list[dict],
+                           included_only: bool = False) -> dict:
     """Reset-to-reset 24h token stacks (Build / Bot / Chat / Cursor / Other) for the Tokens per day chart.
 
     Prefers stored billing items (non-free) bucketed by each event's timestamp.
@@ -4254,6 +4302,8 @@ def compute_tokens_per_day(event_rows, live_tokens, buckets: list[dict]) -> dict
     for ev in event_rows or []:
         ev = dict(ev)
         if (ev.get("usage_type") or "").lower() == "free":
+            continue
+        if included_only and not counts_against_included(ev):
             continue
         epoch = ev.get("event_epoch")
         if epoch is None:
@@ -4307,6 +4357,78 @@ def compute_tokens_per_day(event_rows, live_tokens, buckets: list[dict]) -> dict
     }
 
 
+def compute_extra_usage(event_rows, od_total: float = 0.0) -> dict:
+    """Usage that did not come from the weekly included allowance, from stored events.
+
+    on_demand = paid extra usage (events carry their own dollar cost);
+    credits = credit pool (events carry no cost; grok.com's daily contractedCost
+    does price them, so credits $ = daily total minus on-demand event $).
+    """
+    out = {"ondemand_tokens": 0.0, "ondemand_dollars": 0.0, "ondemand_events": 0,
+           "credits_tokens": 0.0, "credits_events": 0, "ondemand_products": set()}
+    for ev in event_rows or []:
+        ut = event_usage_type(ev)
+        try:
+            tok = float(ev["tokens"] or 0)
+        except (KeyError, IndexError, TypeError, ValueError):
+            tok = 0.0
+        if ut == "on_demand":
+            out["ondemand_tokens"] += tok
+            try:
+                out["ondemand_dollars"] += float(ev["contracted"] or 0)
+            except (KeyError, IndexError, TypeError, ValueError):
+                pass
+            out["ondemand_events"] += 1
+            try:
+                out["ondemand_products"].add(ev["product"] or "?")
+            except (KeyError, IndexError, TypeError):
+                pass
+        elif ut == "credits":
+            out["credits_tokens"] += tok
+            out["credits_events"] += 1
+    out["ondemand_products"] = sorted(out["ondemand_products"])
+    od_total = float(od_total or 0)
+    out["total_dollars"] = od_total
+    rest = od_total - out["ondemand_dollars"]
+    out["credits_dollars"] = rest if (out["credits_tokens"] > 0 and rest > 0.005) else None
+    return out
+
+
+def ondemand_sentence(ctx) -> str:
+    """One plain sentence for the extra-usage note (all three renderers use it)."""
+    ctx = ctx or {}
+    od = float(ctx.get("ondemand_dollars") or 0)
+    if not od:
+        return ""
+    base = f"On-demand cost (outside the weekly included usage) in this week: {fmt_dollars(od)}."
+    x = ctx.get("extra_usage") or {}
+    parts = []
+    if x.get("ondemand_tokens"):
+        seg = (f"paid on-demand {fmt_dollars(x['ondemand_dollars'])} for "
+               f"{fmt_tokens(x['ondemand_tokens'])} tokens "
+               f"({fmt_dollars(x['ondemand_dollars'] / (x['ondemand_tokens'] / 1e6))} per 1M")
+        eff = ctx.get("token_efficiency") or {}
+        inc = eff.get("bot_per_million")
+        if x.get("ondemand_products") == ["grok-bot"] and inc and x["ondemand_dollars"] > 0:
+            seg += f", {x['ondemand_dollars'] / (x['ondemand_tokens'] / 1e6) / inc:.1f}x the included Bot rate of {fmt_dollars(inc)} per 1M"
+        parts.append(seg + ")")
+    if x.get("credits_tokens"):
+        seg = f"credit pool {fmt_tokens(x['credits_tokens'])} tokens"
+        if x.get("credits_dollars"):
+            seg = f"credit pool about {fmt_dollars(x['credits_dollars'])} for {fmt_tokens(x['credits_tokens'])} tokens"
+        parts.append(seg)
+    if parts:
+        base += " Of that: " + "; ".join(parts) + "."
+    return base
+
+
+def week_estimate_reason(model) -> str:
+    """Why daily bars are estimated, in plain words."""
+    if (model or {}).get("no_usage"):
+        return "no usage has been recorded yet this week, so there is nothing to split"
+    return "billing events were not available"
+
+
 def compute_ondemand_dollars(live_cost) -> float:
     """Sum contractedCost / on-demand dollars from query-daily-usage, if any."""
     total = 0.0
@@ -4325,7 +4447,12 @@ ALLOWANCE_NOTE = (
 
 
 def _week_tokens_for_product(token_stats, product: str) -> float:
+    """Tokens that drew from the weekly included allowance (credits and paid
+    on-demand tokens are left out, so $ per token compares like with like)."""
     ts = token_stats or {}
+    inc = ts.get("included_by_product")
+    if inc is not None:
+        return float(inc.get(product) or 0)
     by = ts.get("by_product") or {}
     if product in by:
         return float(by.get(product) or 0)
@@ -4677,9 +4804,35 @@ def build_daily_charts_for_week(
         )
         tpd["week_scoped"] = True
     official = bool(live and live.get("pct") is not None)
+    # The $ chart divides the included dollars over included tokens only;
+    # credit and paid on-demand tokens are stacked on top as on-demand dollars.
+    tpd_inc = dict(compute_tokens_per_day(event_rows, live_tokens, buckets, included_only=True) or {})
     dpd = dict(compute_dollars_per_day(
-        tpd, live if official else None, wstart, wend, live_cost=live_cost,
+        tpd_inc, live if official else None, wstart, wend, live_cost=live_cost,
     ) or {})
+    if dpd.get("rows") and not live_cost:
+        # A past week has no daily-usage cost points; stack the paid on-demand
+        # events (they carry their own dollar cost) on the day they happened.
+        added = 0.0
+        for ev in event_rows or []:
+            if event_usage_type(ev) != "on_demand":
+                continue
+            try:
+                c = float(ev["contracted"] or 0)
+                epoch = float(ev["event_epoch"])
+            except (KeyError, IndexError, TypeError, ValueError):
+                continue
+            if c <= 0:
+                continue
+            for row in dpd["rows"]:
+                if row["start"].timestamp() <= epoch < row["end"].timestamp():
+                    row["ondemand"] += c
+                    added += c
+                    break
+        if added:
+            dpd["ondemand_total"] = float(dpd.get("ondemand_total") or 0) + added
+            dpd["note"] = (dpd.get("note") or "") + (
+                f" Paid on-demand ({fmt_dollars(added)} from stored billing events) is stacked on top.")
     if dpd.get("rows"):
         dpd["title"] = f"Dollars per day ({heading})"
     od = float(dpd.get("ondemand_total") or 0)
@@ -4941,7 +5094,7 @@ def build_html(ctx: dict) -> str:
         )
     od = ctx.get("ondemand_dollars")
     ondemand_html = (
-        f"<p class=note>On-demand cost (outside the weekly included usage) in this week: {fmt_dollars(od)}.</p>"
+        f"<p class=note>{e(ondemand_sentence(ctx))}</p>"
         if od
         else ""
     )
@@ -4980,7 +5133,7 @@ def build_html(ctx: dict) -> str:
     if model.get("estimated"):
         est = (f"<p class=note>Daily bars are estimated from each day's share of this week's "
                f"{e(model.get('weight_name') or 'tokens')}, scaled to the live weekly percent "
-               "(billing events were not available). Hatched bars are estimated. A whole bar is green if that day's total is at or under its own adjusted target, "
+               f"({week_estimate_reason(model)}). Hatched bars are estimated. A whole bar is green if that day's total is at or under its own adjusted target, "
                "or red if it went over (each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used at the start of that day) "
                "divided by the days left including that day. A short tick on the bar marks that target. "
                f"{week_tank_caption(model)} "
@@ -5348,7 +5501,7 @@ def render_summary_top(ctx: dict) -> bytes:
     if od:
         d.text(
             (8, y),
-            f"On-demand cost (outside the weekly included usage) in this week: {fmt_dollars(od)}.",
+            ondemand_sentence(ctx),
             fill=FG_DIM, font=font_tile_s or font_leg,
         )
         y += 22
@@ -6070,6 +6223,7 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
         "week_total": week_total, "token_stats": token_stats, "model_breakdown": model_breakdown,
         "tokens_per_day": tokens_per_day, "dollars_per_day": dollars_per_day,
         "token_efficiency": token_efficiency, "cache_stats": cache_stats, "ondemand_dollars": ondemand_dollars,
+        "extra_usage": compute_extra_usage(event_rows, ondemand_dollars),
         "wstart": wstart, "wend": wend, "wnote": wnote, "week": week_model,
         # For a snapshot load, "Last refreshed" / "as of" is the time the collector
         # fetched the data, not the time the window reloaded it, so old data looks old.
@@ -6504,6 +6658,12 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
                 return False, "official past week dollars per day were all zero"
             if not view.get("has_official_pct"):
                 return False, "official past week lost its percent"
+            # Guard for the 2026-12-07 bug: day bars must add up to the official weekly percent
+            # (credits / paid on-demand events must not become weights).
+            wk = view.get("week") or {}
+            if abs(sum(wk.get("day_pct") or []) - float((view.get("live") or {}).get("pct") or 0)) > 1.0:
+                return False, (f"official past week day bars add up to {sum(wk.get('day_pct') or []):.1f}% "
+                               f"but the weekly percent is {(view.get('live') or {}).get('pct')}")
             if view.get("view_is_current"):
                 return False, "past week marked as current"
             if (view.get("week") or {}).get("current_i") is not None:
@@ -8020,7 +8180,7 @@ class UsageApp:
         self.allowance_note.configure(text=eff.get("note") or "")
         self.ondemand_note.configure(
             text=(
-                f"On-demand cost (outside the weekly included usage) in this week: {fmt_dollars(od)}."
+                ondemand_sentence(ctx)
                 if od else ""
             )
         )
@@ -8063,7 +8223,7 @@ class UsageApp:
             self.week_note.configure(
                 text=(
                     f"Daily bars are estimated from each day's share of this week's {model.get('weight_name') or 'tokens'}, "
-                    f"scaled to the live weekly percent (billing events were not available). Hatched = estimated. "
+                    f"scaled to the live weekly percent ({week_estimate_reason(model)}). Hatched = estimated. "
                     "A whole bar is green if that day's total is at or under its own adjusted target, or red if it went over "
                     "(each source has its own green shade, or its own red shade on an over-target day: Grok Build, Grok Bot, Grok Chat, Cursor; Other is grey). Each day's target is (100 minus the week percent already used "
                     "at the start of that day) divided by the days left including that day. A short tick on the bar marks that target. "
