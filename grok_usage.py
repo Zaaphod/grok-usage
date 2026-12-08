@@ -2752,8 +2752,27 @@ def build_one_history_view(conn: sqlite3.Connection, week: dict, base: dict,
     label = week["label"]
     if official:
         week_model["chart_title"] = f"Week of {week_range_label(wstart, wend)}: budget"
+        try:
+            _t, _i, _cost = load_daily_points(conn, wstart.date() - timedelta(days=1), wend.date() + timedelta(days=1))
+        except Exception:
+            _cost = {}
+        week_model["extra_days"] = compute_extra_by_day(
+            event_rows, buckets, _cost, cents_to_dollars(float((live or {}).get("budget_cents") or 0)))
     else:
         week_model["chart_title"] = f"Week of {week_range_label(wstart, wend)}: tokens"
+        try:
+            _t, _i, _cost = load_daily_points(conn, wstart.date() - timedelta(days=1), wend.date() + timedelta(days=1))
+        except Exception:
+            _cost = {}
+        # No official weekly % for this week: scale extra dollars with the plan's
+        # included $ budget from the stored weekly snapshots (same plan, $553.95).
+        _b = 0.0
+        try:
+            _r = conn.execute("SELECT budget_cents FROM weekly_snapshots WHERE budget_cents > 0 ORDER BY id DESC LIMIT 1").fetchone()
+            _b = cents_to_dollars(float(_r[0])) if _r else 0.0
+        except Exception:
+            _b = 0.0
+        week_model["extra_days"] = compute_extra_by_day(event_rows, buckets, _cost, _b)
     token_stats = compute_week_token_stats(
         event_rows, base.get("api_tokens") or {}, wstart, wend, now,
         today_start=week_model.get("today_start"),
@@ -3999,6 +4018,19 @@ def week_chart_ymax(drawn_max: float, label_base_max: float = 0.0) -> float:
     return float(ymax)
 
 
+def _grow_ymax_for_labels(ymax: float, base: float, lines: int) -> float:
+    """Raise the week-chart Y max (nice steps) so `lines` text lines fit above `base`."""
+    per_line = 0.036
+    need = base + (lines + 0.6) * per_line * ymax
+    guard = 0
+    while ymax < need and guard < 40:
+        nxt = next((st for st in WEEK_Y_STEPS if st > ymax), None)
+        ymax = float(nxt) if nxt is not None else ymax + 10.0
+        need = base + (lines + 0.6) * per_line * ymax
+        guard += 1
+    return float(ymax)
+
+
 def week_chart_token_ymax(drawn_max: float, label_base_max: float = 0.0) -> float:
     """Y max for a token week chart: the smallest 1/2/5 * 10^k that fits."""
     top = max(float(drawn_max or 0.0), 0.0)
@@ -4068,6 +4100,8 @@ def chart_week_budget(model: dict):
             day_targets.append(((100.0 - used_so_far) / left) if left else 0.0)
             used_so_far += (model["day_pct"][i] if i < len(model["day_pct"]) else 0.0)
     drawn_max = 0.0       # tallest bar / tick actually drawn (for the Y scale)
+    pending_labels = []   # (day index, y, text) bar value labels, placed after extras
+    included_top = [0.0] * n
     label_base_max = 0.0  # highest value-label baseline
     for i in range(n):
         if current_i is not None and i > current_i:
@@ -4138,10 +4172,11 @@ def chart_week_budget(model: dict):
             if extra:
                 label += "\n" + "  ".join(extra)
             label_y = max(y, total, (0.0 if token_mode else target))
-            ax.text(i, label_y, label, ha="center", va="bottom",
-                    fontsize=7, color=FG, zorder=5)
-            label_base_max = max(label_base_max, label_y)
+            # Drawn later, after any extra (paid / credit-pool) segments are
+            # stacked on top, so the label sits above the whole stack.
+            pending_labels.append((i, label_y, label))
         drawn_max = max(drawn_max, y, total, target)
+        included_top[i] = max(y, total)
 
     if token_mode:
         if ideal:
@@ -4162,6 +4197,46 @@ def chart_week_budget(model: dict):
                     color=WEEK_ENDED_NOW, linestyle="-", linewidth=1.5,
                     zorder=6, solid_capstyle="butt")
 
+    # Extra usage (paid on-demand + credit pool) stacked on top of each day's
+    # included bar. Same % axis: dollars / the week's included $ budget * 100.
+    # It never changes the included bars, targets, ticks, lines or colors.
+    extra_days = model.get("extra_days") or {}
+    extra_top = list(included_top)
+    extra_cum = []
+    extra_label_lines = []   # (day index, [(text, color), ...]) dollar labels above the stack
+    if (not token_mode) and extra_days.get("has_extra"):
+        pp = list(extra_days.get("paid_pct") or [])
+        cp = list(extra_days.get("credit_pct") or [])
+        pd_ = list(extra_days.get("paid_dollars") or [])
+        cd_ = list(extra_days.get("credit_dollars") or [])
+        run = 0.0
+        for i in range(n):
+            pv = pp[i] if i < len(pp) else 0.0
+            cv = cp[i] if i < len(cp) else 0.0
+            pdl = pd_[i] if i < len(pd_) else 0.0
+            cdl = cd_[i] if i < len(cd_) else 0.0
+            run += pdl + cdl
+            extra_cum.append(run)
+            base = included_top[i]
+            y = base
+            if pv > 0:
+                ax.bar(i, pv, width=width, bottom=y, color=EXTRA_PAID_COLOR,
+                       edgecolor=BG, linewidth=0.4, zorder=3)
+                y += pv
+            if cv > 0:
+                ax.bar(i, cv, width=width, bottom=y, color=EXTRA_CREDIT_COLOR,
+                       hatch=EXTRA_CREDIT_HATCH, edgecolor="#8b6fc0", linewidth=0.4, zorder=3)
+                y += cv
+            extra_top[i] = y
+            drawn_max = max(drawn_max, y)
+            texts = []
+            if cdl > 0.005:
+                texts.append(("+" + fmt_dollars(cdl) + " credit", "#d9c2f5"))
+            if pdl > 0.005:
+                texts.append(("+" + fmt_dollars(pdl) + " paid", "#b695ee"))
+            if texts:
+                extra_label_lines.append((i, texts))
+
     default_title = "This week's tokens" if token_mode else "This week's budget"
     ax.set_ylabel("Tokens" if token_mode else "% of weekly limit")
     ax.set_title(model.get("chart_title") or default_title)
@@ -4172,8 +4247,21 @@ def chart_week_budget(model: dict):
             cum = fmt_tokens(model["cumulative"][i])
         else:
             cum = f"{model['cumulative'][i]:.1f}%"
-        xticks.append(f"{b['label']}\n{cum}")
+        tick = f"{b['label']}\n{cum}"
+        if extra_cum and (extra_cum[i] > 0.005):
+            tick += f"\n+{fmt_dollars(extra_cum[i])} extra"
+        xticks.append(tick)
     ax.set_xticklabels(xticks, fontsize=8)
+
+    # Bar value labels: above the included bar, or above the extra segments
+    # stacked on it.
+    for i, label_y, label in pending_labels:
+        top = max(label_y, extra_top[i])
+        ax.text(i, top, label, ha="center", va="bottom", fontsize=7, color=FG, zorder=5)
+        label_base_max = max(label_base_max, top)
+    # Extra dollar labels sit above the stack (and above the bar's own % label
+    # when it has one). Reserve room for them before choosing the Y max.
+    label_days = {i for i, _y, _l in pending_labels}
     # Auto-scale to what is drawn: bars, white ticks (past days and today),
     # Ideal, Adjusted, and the If today ended now line. Future days'
     # day_targets are not drawn (the last day's can be 100%), so they no
@@ -4185,13 +4273,29 @@ def chart_week_budget(model: dict):
         ended_h = ended if (ended is not None and ended > 0) else 0.0
         drawn_max = max(drawn_max, ideal, (model["adjusted"] or 0.0) if model["days_left"] else 0.0, ended_h)
         ymax = week_chart_ymax(drawn_max, label_base_max)
+        for i, texts in extra_label_lines:
+            need_lines = len(texts) + (2 if i in label_days else 0)
+            ymax = _grow_ymax_for_labels(ymax, extra_top[i], need_lines)
     ax.set_ylim(0, ymax)
     # Reposition bar labels with a small gap now that Y max is known.
+    gap = ymax * 0.015
     if token_mode:
-        gap = ymax * 0.015
         for t in list(ax.texts):
             x_t, y_t = t.get_position()
             t.set_position((x_t, y_t + gap))
+    for i, texts in extra_label_lines:
+        # Pixel offsets keep the dollar labels snug above the stack and above
+        # the day's own % label (about 12 px per label line).
+        own_lines = 0
+        if i in label_days:
+            own_lines = len(next(l for j, _y, l in pending_labels if j == i).split("\n"))
+        base_px = 4 + own_lines * 12
+        # texts are ordered top segment first (credit) then paid; draw bottom-up
+        for k, (txt, col) in enumerate(reversed(texts)):
+            ax.annotate(txt, xy=(i, extra_top[i]), xytext=(0, base_px + k * 11),
+                        textcoords="offset points", ha="center", va="bottom",
+                        fontsize=6.8, color=col, zorder=8, fontweight="bold",
+                        annotation_clip=False)
     ax.set_xlim(-0.6, n - 0.4)
     ax.grid(True, axis="y", alpha=0.35)
     handles = [
@@ -4232,8 +4336,29 @@ def chart_week_budget(model: dict):
         if ended is not None:
             handles.append(Line2D([0], [0], color=WEEK_ENDED_NOW, linestyle="-", linewidth=1.5,
                                   label=f"If today ended now  {ended:.1f}%"))
+    if (not token_mode) and extra_days.get("has_extra"):
+        if extra_days.get("paid_total", 0) > 0.005:
+            handles.append(Patch(facecolor=EXTRA_PAID_COLOR, edgecolor=BG, label="Paid extra"))
+        if extra_days.get("credit_total", 0) > 0.005:
+            handles.append(Patch(facecolor=EXTRA_CREDIT_COLOR, edgecolor="#8b6fc0",
+                                 hatch=EXTRA_CREDIT_HATCH, label="Credit pool"))
     legend_above(ax, handles)
     fig.tight_layout()
+    cap = extra_note_sentence(extra_days) if (not token_mode) else ""
+    if token_mode and extra_days and (extra_days.get("paid_total", 0) > 0.005 or extra_days.get("credit_total", 0) > 0.005):
+        bits = []
+        for i, b in enumerate(buckets):
+            v = extra_days["paid_dollars"][i] + extra_days["credit_dollars"][i]
+            if v > 0.005:
+                bits.append(f"{b['label']} {fmt_dollars(v)}")
+        cap = ("Extra paid / credit-pool usage this week (" + ", ".join(bits) + ") is not stacked here: "
+               "this week's chart is in tokens because no official weekly % was stored for it.")
+    if cap:
+        import textwrap
+        lines = textwrap.wrap(cap, 165)
+        fig.tight_layout(rect=(0, 0.028 * len(lines) + 0.005, 1, 1))
+        fig.text(0.5, 0.006, "\n".join(lines), ha="center", va="bottom", fontsize=7,
+                 color="#b9b7b4")
     return fig
 
 
@@ -4392,6 +4517,131 @@ def compute_extra_usage(event_rows, od_total: float = 0.0) -> dict:
     rest = od_total - out["ondemand_dollars"]
     out["credits_dollars"] = rest if (out["credits_tokens"] > 0 and rest > 0.005) else None
     return out
+
+
+EXTRA_PAID_COLOR = "#9b6ee0"     # purple: paid on-demand extra, stacked on top of the included bar
+EXTRA_CREDIT_COLOR = "#d9c2f5"   # light purple, hatched: credit-pool extra
+EXTRA_CREDIT_HATCH = "xx"
+
+
+def _utc_day(epoch: float) -> str:
+    return datetime.fromtimestamp(float(epoch), tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _ev_get(ev, key):
+    try:
+        return ev[key]
+    except (KeyError, IndexError, TypeError):
+        try:
+            return ev.get(key)
+        except AttributeError:
+            return None
+
+
+def compute_extra_by_day(event_rows, buckets, daily_cost=None, budget_dollars: float = 0.0) -> dict:
+    """Paid on-demand and credit-pool dollars per reset-aligned day, for stacking on
+    the daily budget chart (added 2026-12-07 at James's request).
+
+    Paid on-demand: each on_demand event carries its own dollar cost, so it is exact
+    and bucketed by its own timestamp.
+    Credit pool: credit events carry no cost. grok.com's daily contractedCost (UTC
+    calendar days) prices them together with paid on-demand, so for each UTC day
+    credit $ = daily contractedCost - paid on-demand event $ that UTC day. That UTC-day
+    credit $ is spread over the credit events by their tokens and each event is put
+    in its reset-aligned day, so a credit run that crosses a reset-day boundary is
+    split where it happened. If a UTC day with credit events has no daily cost
+    point, those credit tokens are left unpriced (never invented).
+    Percent on the chart = dollars / the week's included $ budget * 100.
+    """
+    n = len(buckets)
+    paid = [0.0] * n
+    credit = [0.0] * n
+    credit_tok = [0.0] * n
+    unpriced_tok = 0.0
+    cost_by_day: dict = defaultdict(float)
+    for (day, _p), v in (daily_cost or {}).items():
+        try:
+            cost_by_day[day] += float(v or 0)
+        except (TypeError, ValueError):
+            pass
+    od_by_utc: dict = defaultdict(float)
+    cr_tok_by_utc: dict = defaultdict(float)
+    evs = []
+    for ev in event_rows or []:
+        ut = event_usage_type(ev)
+        if ut not in ("on_demand", "credits"):
+            continue
+        epoch = _ev_get(ev, "event_epoch")
+        if epoch is None:
+            ts = _parse_ts(_ev_get(ev, "event_time"))
+            epoch = ts.timestamp() if ts else None
+        if epoch is None:
+            continue
+        epoch = float(epoch)
+        i = assign_event_to_bucket(datetime.fromtimestamp(epoch, tz=timezone.utc), buckets)
+        if i is None:
+            continue
+        tok = float(_ev_get(ev, "tokens") or 0)
+        if ut == "on_demand":
+            c = float(_ev_get(ev, "contracted") or 0)
+            paid[i] += c
+            od_by_utc[_utc_day(epoch)] += c
+        else:
+            credit_tok[i] += tok
+            cr_tok_by_utc[_utc_day(epoch)] += tok
+            evs.append((i, epoch, tok))
+    credit_usd_by_utc = {}
+    for day, tok in cr_tok_by_utc.items():
+        if tok <= 0:
+            continue
+        if day in cost_by_day:
+            rest = cost_by_day[day] - od_by_utc.get(day, 0.0)
+            credit_usd_by_utc[day] = max(rest, 0.0)
+    for i, epoch, tok in evs:
+        day = _utc_day(epoch)
+        if day in credit_usd_by_utc and cr_tok_by_utc[day] > 0:
+            credit[i] += credit_usd_by_utc[day] * tok / cr_tok_by_utc[day]
+        else:
+            unpriced_tok += tok
+    budget = float(budget_dollars or 0)
+    paid_pct = [(100.0 * v / budget) if budget else 0.0 for v in paid]
+    credit_pct = [(100.0 * v / budget) if budget else 0.0 for v in credit]
+    return {
+        "paid_dollars": paid,
+        "credit_dollars": credit,
+        "credit_tokens": credit_tok,
+        "paid_pct": paid_pct,
+        "credit_pct": credit_pct,
+        "paid_total": sum(paid),
+        "credit_total": sum(credit),
+        "unpriced_credit_tokens": unpriced_tok,
+        "budget_dollars": budget,
+        "has_extra": any(v > 0.005 for v in paid) or any(v > 0.005 for v in credit),
+    }
+
+
+def extra_note_sentence(x) -> str:
+    """Plain sentence for the chart note saying how the extra segments are figured."""
+    if not x or not x.get("has_extra"):
+        if x and x.get("unpriced_credit_tokens"):
+            return (f"Credit-pool usage ({fmt_tokens(x['unpriced_credit_tokens'])} tokens) has no grok.com daily cost "
+                    "point, so it is not priced or drawn.")
+        return ""
+    bits = []
+    if x["paid_total"] > 0.005:
+        bits.append(f"paid extra {fmt_dollars(x['paid_total'])}")
+    if x["credit_total"] > 0.005:
+        bits.append(f"credit pool about {fmt_dollars(x['credit_total'])}")
+    s = ("Extra usage on top of the included bars (outside the weekly allowance, not counted in the % under each day): "
+         + ", ".join(bits) + ". ")
+    s += ("Paid extra dollars are each paid event's own cost, placed on the reset-aligned day it happened. ")
+    if x["credit_total"] > 0.005:
+        s += ("Credit-pool events carry no cost, so their dollars are grok.com's daily cost minus the paid events "
+              "of that UTC day, spread over the credit events by tokens. ")
+    if x.get("unpriced_credit_tokens"):
+        s += f"Credit-pool usage with no daily cost point ({fmt_tokens(x['unpriced_credit_tokens'])} tokens) is not drawn. "
+    s += f"Heights use dollars divided by the week's included budget ({fmt_dollars(x['budget_dollars'])})."
+    return s
 
 
 def ondemand_sentence(ctx) -> str:
@@ -6122,6 +6372,9 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
         event_rows=event_rows,
         event_stats=dict(event_fetch_stats or {}),
     )
+    week_model["extra_days"] = compute_extra_by_day(
+        event_rows, buckets, live_cost if live_daily_ok else {},
+        cents_to_dollars(float((live or {}).get("budget_cents") or 0)))
     token_stats = compute_week_token_stats(
         event_rows, api_tokens, wstart, wend, now,
         today_start=week_model.get("today_start"),
@@ -8245,6 +8498,10 @@ class UsageApp:
                     "The number under each day is the week total at the end of that day."
                 )
             )
+
+        _xn = extra_note_sentence(model.get("extra_days"))
+        if _xn and (model.get("y_unit") or "pct") != "tokens":
+            self.week_note.configure(text=(self.week_note.cget("text") or "") + " " + _xn)
 
         self._clear_canvases()
         t0 = time.perf_counter()
