@@ -3966,7 +3966,42 @@ def future_tank_height(adjusted: float, if_ended_now) -> float:
     return adj
 
 
+def mpl_no_mathtext(artists) -> None:
+    """Turn off matplotlib mathtext for chart text, so a pair of dollar signs in a
+    dollar amount (e.g. "$20.19 ... $13.21") is shown literally instead of being
+    read as math (which drops the $ and italicises the words between them).
+    Uses Text.set_parse_math (matplotlib 3.6+); on older matplotlib it escapes
+    each $ as \\$ instead. Safe to call with None or a list of artists."""
+    if artists is None:
+        return
+    if not isinstance(artists, (list, tuple)):
+        artists = [artists]
+    for art in artists:
+        if art is None:
+            continue
+        setter = getattr(art, "set_parse_math", None)
+        if callable(setter):
+            setter(False)
+        else:
+            try:
+                t = art.get_text()
+                art.set_text(t.replace("\\$", "$").replace("$", "\\$"))
+            except Exception:
+                pass
+
+
+def mpl_fig_dollar_safe(fig) -> None:
+    """Disable mathtext on every text artist of a chart: titles, axis labels,
+    tick labels, legend texts, annotations and figure texts."""
+    try:
+        from matplotlib.text import Text
+        mpl_no_mathtext([t for t in fig.findobj(Text)])
+    except Exception:
+        pass
+
+
 def fig_to_png(fig) -> bytes:
+    mpl_fig_dollar_safe(fig)
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=130, facecolor=fig.get_facecolor())
     return buf.getvalue()
@@ -4292,10 +4327,10 @@ def chart_week_budget(model: dict):
         base_px = 4 + own_lines * 12
         # texts are ordered top segment first (credit) then paid; draw bottom-up
         for k, (txt, col) in enumerate(reversed(texts)):
-            ax.annotate(txt, xy=(i, extra_top[i]), xytext=(0, base_px + k * 11),
+            mpl_no_mathtext(ax.annotate(txt, xy=(i, extra_top[i]), xytext=(0, base_px + k * 11),
                         textcoords="offset points", ha="center", va="bottom",
                         fontsize=6.8, color=col, zorder=8, fontweight="bold",
-                        annotation_clip=False)
+                        annotation_clip=False))
     ax.set_xlim(-0.6, n - 0.4)
     ax.grid(True, axis="y", alpha=0.35)
     handles = [
@@ -4357,8 +4392,8 @@ def chart_week_budget(model: dict):
         import textwrap
         lines = textwrap.wrap(cap, 165)
         fig.tight_layout(rect=(0, 0.028 * len(lines) + 0.005, 1, 1))
-        fig.text(0.5, 0.006, "\n".join(lines), ha="center", va="bottom", fontsize=7,
-                 color="#b9b7b4")
+        mpl_no_mathtext(fig.text(0.5, 0.006, "\n".join(lines), ha="center", va="bottom", fontsize=7,
+                                color="#b9b7b4"))
     return fig
 
 
