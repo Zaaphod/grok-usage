@@ -4901,6 +4901,192 @@ def price_rate_boxes(live, eff) -> list[dict]:
     return boxes
 
 
+# ---- Current rate ($ per 1M tokens over the most recent ~15 minutes) -------------------
+# The week figure above is a running average from the reset to now. The current rate
+# compares two stored 5-minute weekly snapshots about 15 minutes apart: the change in
+# the product's cents divided by the included-allowance tokens in billing events
+# between those two snapshot times. Credits and on_demand events are never counted.
+CURRENT_RATE_TARGET_S = 15 * 60       # window length we aim for
+CURRENT_RATE_MIN_SPAN_S = 10 * 60     # shortest snapshot pair we accept
+CURRENT_RATE_MAX_SPAN_S = 30 * 60     # longest (collector gap) we accept
+CURRENT_RATE_MIN_TOKENS = 1_000_000   # fewer tokens than this: not meaningful
+CURRENT_RATE_MIN_CENTS = 10           # snapshots are whole cents: under 10c is too coarse
+CURRENT_RATE_STALE_S = 15 * 60        # newest snapshot older than this is called out
+CURRENT_RATE_PRODUCTS = ("grok-build", "grok-bot")
+
+
+def _current_rate_window_label(a: datetime, b: datetime, now: datetime | None = None) -> str:
+    a = a.astimezone(TZ)
+    b = b.astimezone(TZ)
+
+    def hm(d: datetime, with_ampm: bool) -> str:
+        s = d.strftime("%I:%M %p" if with_ampm else "%I:%M").lstrip("0")
+        return s
+
+    same_ampm = a.strftime("%p") == b.strftime("%p")
+    text = f"{hm(a, not same_ampm)} – {hm(b, True)} ET"
+    ref = (now or datetime.now(timezone.utc)).astimezone(TZ)
+    if b.date() != ref.date():
+        text = b.strftime("%b %d, ").replace(" 0", " ") + text
+    return text
+
+
+def compute_current_rate(conn, now: datetime | None = None) -> dict:
+    """Rate over the newest ~15 minutes of stored snapshots. Never raises on thin data.
+
+    Returns {"state": "ok"|"reset"|"nodata", "reason": str, "window_start", "window_end",
+    "age_s", "label", "products": {product: {...}}}. Each product entry has a
+    "state" of "rate", "few" (too little usage), "capped" (100% / credits / on_demand)
+    or "reset", plus the numbers when there is a rate.
+    """
+    now = now or datetime.now(timezone.utc)
+    rows = conn.execute(
+        "SELECT id, fetched_at, week_start, used_cents, budget_cents, pct, by_product_json "
+        "FROM weekly_snapshots ORDER BY id DESC LIMIT 60"
+    ).fetchall()
+    snaps = []
+    for r in rows:
+        fe = _parse_ts(r["fetched_at"])
+        if fe is None:
+            continue
+        try:
+            by = json.loads(r["by_product_json"] or "{}") or {}
+        except (TypeError, ValueError):
+            by = {}
+        snaps.append({
+            "fe": fe, "ws": _parse_ts(r["week_start"]), "by": by,
+            "used": r["used_cents"], "budget": r["budget_cents"], "pct": r["pct"],
+        })
+    out: dict = {"state": "nodata", "reason": "no stored snapshots yet", "products": {}}
+    if not snaps:
+        return out
+    snaps.sort(key=lambda s: s["fe"])
+    latest = snaps[-1]
+    out["window_end"] = latest["fe"]
+    out["age_s"] = max(0.0, (now - latest["fe"]).total_seconds())
+    target = latest["fe"].timestamp() - CURRENT_RATE_TARGET_S
+
+    def span(s):
+        return (latest["fe"] - s["fe"]).total_seconds()
+
+    cands = [s for s in snaps[:-1] if CURRENT_RATE_MIN_SPAN_S <= span(s) <= CURRENT_RATE_MAX_SPAN_S]
+    same_week = [
+        s for s in cands
+        if (s["ws"] is None and latest["ws"] is None)
+        or (s["ws"] is not None and latest["ws"] is not None and abs((s["ws"] - latest["ws"]).total_seconds()) < 2)
+    ]
+    if not same_week:
+        if cands:
+            out.update(state="reset", reason="week just reset")
+        else:
+            out.update(reason="no stored snapshot from about 15 minutes ago")
+        return out
+    first = min(same_week, key=lambda s: abs(s["fe"].timestamp() - target))
+    t0, t1 = first["fe"].timestamp(), latest["fe"].timestamp()
+    out["window_start"] = first["fe"]
+    out["label"] = _current_rate_window_label(first["fe"], latest["fe"], now)
+    out["state"] = "ok"
+    out["reason"] = ""
+    budget = float(latest["budget"] or 0)
+    at_cap = bool(budget) and (
+        float(latest["used"] or 0) >= budget or float(latest["pct"] or 0) >= 99.95
+    )
+    # tokens by product and usage type between the two snapshot times
+    tok: dict = {}
+    for r in conn.execute(
+        "SELECT product, LOWER(COALESCE(usage_type, '')) AS ut, SUM(tokens) AS t FROM events "
+        "WHERE event_epoch > ? AND event_epoch <= ? GROUP BY product, ut", (t0, t1)
+    ):
+        tok[(r["product"], r["ut"])] = float(r["t"] or 0)
+    for prod in CURRENT_RATE_PRODUCTS:
+        cents = float(latest["by"].get(prod) or 0) - float(first["by"].get(prod) or 0)
+        inc = tok.get((prod, "included"), 0.0)
+        paid = tok.get((prod, "on_demand"), 0.0)
+        cred = tok.get((prod, "credits"), 0.0)
+        rec = {"product": prod, "cents": cents, "tokens": inc, "paid_tokens": paid, "credit_tokens": cred}
+        if cents < 0:
+            rec.update(state="reset", reason="week just reset")
+        elif at_cap or paid > 0 or cred > 0:
+            bits = []
+            if at_cap:
+                bits.append("weekly allowance at 100%")
+            if paid > 0:
+                bits.append(f"{fmt_tokens(paid)} tokens of paid extra")
+            if cred > 0:
+                bits.append(f"{fmt_tokens(cred)} tokens from the credit pool")
+            rec.update(state="capped", reason="; ".join(bits))
+        elif inc < CURRENT_RATE_MIN_TOKENS or cents < CURRENT_RATE_MIN_CENTS or not budget:
+            rec.update(state="few", reason=(
+                f"{fmt_tokens(inc)} tokens and {fmt_dollars(max(cents, 0) / 100.0)} in the window; "
+                f"needs about {fmt_tokens(CURRENT_RATE_MIN_TOKENS)} tokens"
+            ))
+        else:
+            dollars = cents / 100.0
+            pct = 100.0 * cents / budget
+            rec.update(
+                state="rate", dollars=dollars, pct=pct,
+                per_million=dollars / (inc / 1_000_000.0),
+                tokens_per_dollar=inc / dollars,
+                tokens_per_pct=inc / pct,
+            )
+        out["products"][prod] = rec
+    return out
+
+
+def add_current_rate_boxes(eff: dict, cur: dict | None) -> None:
+    """Append the "Current rate, last 15 min" boxes under the week-average boxes.
+
+    The week-average boxes are not touched. A label box with the time window comes
+    first, then one box for each of Grok Build and Grok Bot that already has a
+    week box (so Build only appears once it has usage this week).
+    """
+    if not eff or not cur or not eff.get("boxes"):
+        return
+    eff["current_rate"] = cur
+    state = cur.get("state")
+    if state == "ok":
+        sub = "newest stored 5-minute snapshots"
+        if cur.get("age_s", 0) > CURRENT_RATE_STALE_S:
+            sub += f"  ·  newest is {int(cur['age_s'] // 60)} min old"
+        eff["boxes"].append({"title": "Current rate, last 15 min", "value": cur.get("label") or "", "sub": sub})
+    else:
+        eff["boxes"].append({
+            "title": "Current rate, last 15 min",
+            "value": "no rate yet",
+            "sub": cur.get("reason") or "",
+        })
+    have = {rec["product"] for rec in eff.get("products") or []}
+    for prod in CURRENT_RATE_PRODUCTS:
+        if prod not in have:
+            continue
+        name = display_name(prod)
+        rec = (cur.get("products") or {}).get(prod)
+        title = f"{name}, current"
+        if state != "ok" or not rec:
+            eff["boxes"].append({"title": title, "value": "no rate yet", "sub": ""})
+            continue
+        st = rec["state"]
+        if st == "rate":
+            eff["boxes"].append({
+                "title": title,
+                "value": f"{fmt_dollars(rec['per_million'])} per 1M tokens",
+                "sub": (
+                    f"$1 = {fmt_tokens(rec['tokens_per_dollar'])} tokens"
+                    f"  ·  1% = {fmt_tokens(rec['tokens_per_pct'])}"
+                    f"  ·  {fmt_tokens(rec['tokens'])} tokens in window"
+                ),
+            })
+        elif st == "few":
+            eff["boxes"].append({"title": title, "value": "not enough recent usage", "sub": rec.get("reason") or ""})
+        elif st == "capped":
+            eff["boxes"].append({
+                "title": title, "value": "allowance used up",
+                "sub": "no included-allowance rate: " + (rec.get("reason") or ""),
+            })
+        else:
+            eff["boxes"].append({"title": title, "value": "week just reset", "sub": ""})
+
+
 def weekly_product_rates(live, week_tokens: dict) -> dict:
     """Per-product $ and % of weekly budget per token.
 
@@ -6358,11 +6544,25 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
 
     wstart, wend, wnote = weekly_window(live)
     buckets = week_buckets(wstart, wend)
+    current_rate = None
     try:
         with open_store() as conn:
             if live_daily_ok:
                 upsert_daily_points(conn, live_tokens, live_included, live_cost)
+            # Current rate: a snapshot load must read the collector's snapshots BEFORE
+            # this window adds its own copy of the newest one at "now" (that copy would
+            # pair stale cents with newer events); a live fetch includes its own fresh row.
+            if skip_network:
+                try:
+                    current_rate = compute_current_rate(conn, datetime.now(timezone.utc))
+                except Exception as ex:
+                    log(f"  current rate unavailable: {type(ex).__name__}")
             save_weekly_snapshot(conn, live, wstart, wend)
+            if not skip_network:
+                try:
+                    current_rate = compute_current_rate(conn, datetime.now(timezone.utc))
+                except Exception as ex:
+                    log(f"  current rate unavailable: {type(ex).__name__}")
             event_rows = events_in_window(conn, wstart, wend)
             conn.commit()
     except Exception as ex:
@@ -6454,6 +6654,10 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
             f"(outside the weekly included usage)",
         ))
     token_efficiency = compute_token_efficiency(live, token_stats)
+    try:
+        add_current_rate_boxes(token_efficiency, current_rate)
+    except Exception as ex:
+        log(f"  current rate boxes unavailable: {type(ex).__name__}")
     if token_efficiency.get("line") or token_efficiency.get("price_lines"):
         sources.append(("Price per token", token_efficiency.get("line") or ""))
     if dollars_per_day.get("has_included") or dollars_per_day.get("ondemand_total"):
@@ -6830,6 +7034,121 @@ def self_test_autorefresh() -> tuple[bool, str]:
         NAS_SNAPSHOT = saved
     return True, (f"ok: decision rules and file signature work; checks every {AUTO_REFRESH_SEC}s, "
                   f"reloads after {AUTO_REFRESH_SETTLE_SEC}s settle")
+
+
+def self_test_current_rate(store_path: Path | None = None) -> tuple[bool, str]:
+    """No window: check the 15-minute current rate on made-up stores, then on a store copy.
+
+    Covers a steady rate, too little usage, zero cost change, a reset inside the window,
+    the 100% cap, credits / on_demand events, an idle Build, and a stale newest snapshot.
+    """
+    import tempfile
+    base = datetime(2026, 12, 8, 18, 0, tzinfo=timezone.utc)
+    wk = datetime(2026, 12, 8, 1, 39, 39, tzinfo=timezone.utc)
+
+    def make(snaps, events):
+        c = sqlite3.connect(":memory:")
+        c.row_factory = sqlite3.Row
+        c.executescript(
+            "CREATE TABLE weekly_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, fetched_at TEXT, resets_at TEXT,"
+            " used_cents REAL, budget_cents REAL, pct REAL, week_start TEXT, week_end TEXT, by_product_json TEXT);"
+            "CREATE TABLE events (billing_item_id TEXT PRIMARY KEY, event_epoch REAL, product TEXT, usage_type TEXT, tokens REAL);"
+        )
+        for (t, ws, bot, build, pct) in snaps:
+            by = {"grok-bot": bot}
+            if build is not None:
+                by["grok-build"] = build
+            c.execute(
+                "INSERT INTO weekly_snapshots(fetched_at, week_start, used_cents, budget_cents, pct, by_product_json) VALUES (?,?,?,?,?,?)",
+                (t.isoformat(), ws.isoformat(), bot + (build or 0), 55395.0, pct, json.dumps(by)))
+        for i, (t, prod, ut, tk) in enumerate(events):
+            c.execute("INSERT INTO events VALUES (?,?,?,?,?)", (f"e{i}", t.timestamp(), prod, ut, tk))
+        return c
+
+    def steady(cents_per_5=30, tok_per_5=1_000_000, n=7, ws=wk, pct=20.0, usage="included", build=None):
+        snaps = [(base + timedelta(minutes=5 * i), ws, 1000 + cents_per_5 * i, build, pct) for i in range(n)]
+        events = [(base + timedelta(minutes=5 * i - 2), "grok-bot", usage, tok_per_5) for i in range(1, n)]
+        return make(snaps, events)
+
+    now = base + timedelta(minutes=31)
+    problems: list[str] = []
+
+    def check(name, cond):
+        if not cond:
+            problems.append(name)
+
+    # 1. steady: 90 cents over 3M included tokens in 15 min = $0.30 per 1M
+    cur = compute_current_rate(steady(), now)
+    b = cur["products"].get("grok-bot", {})
+    check("steady state", cur["state"] == "ok" and b.get("state") == "rate")
+    check("steady $/1M", abs(b.get("per_million", 0) - 0.30) < 1e-9)
+    check("steady $1 tokens", abs(b.get("tokens_per_dollar", 0) - 1_000_000 / 0.30) < 1)
+    check("steady 1% tokens", abs(b.get("tokens_per_pct", 0) - 3_000_000 / (100 * 90 / 55395.0)) < 1)
+    check("window is 15 min", abs((cur["window_end"] - cur["window_start"]).total_seconds() - 900) < 1)
+    check("window label", cur.get("label", "").endswith("ET") and "–" in cur.get("label", ""))
+    eff = {"products": [{"product": "grok-bot", "name": "Grok Bot"}], "boxes": [{"title": "Grok Bot", "value": "$0.32 per 1M tokens", "sub": ""}]}
+    add_current_rate_boxes(eff, cur)
+    titles = [x["title"] for x in eff["boxes"]]
+    check("boxes appended", titles == ["Grok Bot", "Current rate, last 15 min", "Grok Bot, current"])
+    check("week box untouched", eff["boxes"][0]["value"] == "$0.32 per 1M tokens")
+    check("current box value", eff["boxes"][-1]["value"] == "$0.30 per 1M tokens")
+    # 2. too few tokens, and 3. zero cost change
+    cur = compute_current_rate(steady(tok_per_5=200_000), now)
+    check("few tokens", cur["products"]["grok-bot"]["state"] == "few")
+    cur = compute_current_rate(steady(cents_per_5=0), now)
+    check("zero cost change", cur["products"]["grok-bot"]["state"] == "few")
+    # 4. reset inside the window (new week_start partway through) and cents drop
+    snaps = [(base + timedelta(minutes=5 * i), wk if i < 5 else wk + timedelta(days=7), 90000 if i < 5 else 20 * (i - 4), None, 99.0 if i < 5 else 0.1) for i in range(7)]
+    cur = compute_current_rate(make(snaps, []), now)
+    check("reset in window", cur["state"] == "reset" and not cur["products"])
+    # 5. 100% cap
+    cur = compute_current_rate(steady(pct=100.0), now)
+    check("cap at 100%", cur["products"]["grok-bot"]["state"] == "capped")
+    # 6. credits / on_demand events in the window
+    for ut in ("credits", "on_demand"):
+        c = steady()
+        c.execute("INSERT INTO events VALUES (?,?,?,?,?)", ("x" + ut, (base + timedelta(minutes=27)).timestamp(), "grok-bot", ut, 500_000))
+        check("extra events " + ut, compute_current_rate(c, now)["products"]["grok-bot"]["state"] == "capped")
+    # 7. Build with a rate of its own, idle Build, and a stale newest snapshot
+    snaps = [(base + timedelta(minutes=5 * i), wk, 1000 + 30 * i, 500 + 50 * i if i < 4 else 650, 20.0) for i in range(7)]
+    events = [(base + timedelta(minutes=5 * i - 2), "grok-bot", "included", 1_000_000) for i in range(1, 7)]
+    events += [(base + timedelta(minutes=5 * i - 2), "grok-build", "included", 2_000_000) for i in range(1, 4)]
+    cur = compute_current_rate(make(snaps, events), now)
+    check("build window rate", cur["products"]["grok-build"]["state"] in ("rate", "few"))
+    check("bot with build", cur["products"]["grok-bot"]["state"] == "rate")
+    snaps = [(base + timedelta(minutes=5 * i), wk, 1000 + 30 * i, 500, 20.0) for i in range(7)]
+    cur = compute_current_rate(make(snaps, events[:6]), now)
+    check("idle build", cur["products"]["grok-build"]["state"] == "few")
+    cur = compute_current_rate(steady(), base + timedelta(minutes=70))
+    eff = {"products": [{"product": "grok-bot", "name": "Grok Bot"}], "boxes": [{"title": "Grok Bot", "value": "x", "sub": ""}]}
+    add_current_rate_boxes(eff, cur)
+    check("stale note", "min old" in eff["boxes"][1]["sub"])
+    # 8. empty store and gap in snapshots
+    check("empty store", compute_current_rate(make([], []), now)["state"] == "nodata")
+    snaps = [(base, wk, 1000, None, 20.0), (base + timedelta(minutes=50), wk, 2000, None, 21.0)]
+    check("gap", compute_current_rate(make(snaps, []), now)["state"] == "nodata")
+    if problems:
+        return False, "failed: " + ", ".join(problems)
+    detail = "synthetic checks passed"
+    if store_path is not None:
+        store_path = Path(store_path)
+        if not store_path.is_file():
+            return False, f"store not found: {store_path}"
+        src = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+        src.row_factory = sqlite3.Row
+        cur = compute_current_rate(src, datetime.now(timezone.utc))
+        src.close()
+        bits = [f"state={cur['state']}"]
+        if cur.get("label"):
+            bits.append("window " + cur["label"])
+        for prod, rec in (cur.get("products") or {}).items():
+            if rec["state"] == "rate":
+                bits.append(f"{prod} {fmt_dollars(rec['per_million'])} per 1M, $1 = {fmt_tokens(rec['tokens_per_dollar'])}, "
+                            f"1% = {fmt_tokens(rec['tokens_per_pct'])}, {fmt_tokens(rec['tokens'])} tokens")
+            else:
+                bits.append(f"{prod} {rec['state']}: {rec.get('reason', '')}")
+        detail += "; real store: " + "; ".join(bits)
+    return True, detail
 
 
 def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
@@ -9541,6 +9860,8 @@ def parse_args() -> argparse.Namespace:
                     help="Hidden window size save/restore self-test, then exit. Use with --settings-file.")
     ap.add_argument("--test-week-history", metavar="OUT_DIR",
                     help="No-window check of past-week views against a usage store; write chart PNGs to OUT_DIR and exit.")
+    ap.add_argument("--test-current-rate", action="store_true",
+                    help="No-window check of the 15-minute current rate on made-up data (and on --store when given), then exit.")
     ap.add_argument("--store", help="SQLite usage store for --test-week-history (a copy is used; the file is not modified).")
     return ap.parse_args()
 
@@ -9581,6 +9902,13 @@ def main() -> int:
         except Exception as ex:
             log(f"Window size self-test failed: {type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}")
             return 1
+    if getattr(args, "test_current_rate", False):
+        try:
+            ok, detail = self_test_current_rate(Path(args.store) if args.store else None)
+        except Exception as ex:
+            ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
+        log("Current rate self-test: " + detail)
+        return 0 if ok else 1
     if getattr(args, "test_week_history", None):
         store = Path(args.store) if args.store else None
         if store is None:
