@@ -4953,6 +4953,8 @@ def compute_current_rate(conn, now: datetime | None = None) -> dict:
             by = json.loads(r["by_product_json"] or "{}") or {}
         except (TypeError, ValueError):
             by = {}
+        if not by and float(r["used_cents"] or 0) > 0:
+            continue  # the collector now and then stores a snapshot with no by-product split; it says nothing about the rate
         snaps.append({
             "fe": fe, "ws": _parse_ts(r["week_start"]), "by": by,
             "used": r["used_cents"], "budget": r["budget_cents"], "pct": r["pct"],
@@ -5149,6 +5151,8 @@ def _compute_cost_history(conn) -> dict:
             by = {}
         budget = float(r["budget_cents"] or 0)
         used = float(r["used_cents"] or 0)
+        if not by and used > 0:
+            continue  # a snapshot stored with no by-product split (collector hiccup) is not a cost reading
         snaps.append({
             "fe": fe.timestamp(), "ws": ws.timestamp(),
             "we": (_parse_ts(r["week_end"]).timestamp() if _parse_ts(r["week_end"]) else None),
@@ -5266,6 +5270,7 @@ def _compute_cost_history(conn) -> dict:
             cred.append(cur)
     out["credits"] = [(a, b) for a, b in cred]
     out["capped_spans"] = capped_spans
+    out["segs"] = segs
     if not any(out["products"][p]["bins"] for p in COST_HIST_PRODUCTS) and not weeks:
         return {}
     return out
@@ -5383,6 +5388,202 @@ def chart_cost_history(model: dict):
                 ha="center", va="bottom", fontsize=7, color=EXTRA_CREDIT_COLOR, zorder=7)
     fig.tight_layout()
     return fig
+
+# ---- Cost per 1M tokens, one selected week (same method, finer bins) --------------------
+COST_WEEK_BIN_H = 1                   # hours per bin (ET-aligned)
+COST_WEEK_MIN_TOKENS = 1_000_000      # skip hours with fewer included tokens than this
+COST_WEEK_IDLE_S = 3 * 3600           # break the line across more than this with no usable bin
+COST_WEEK_COLLECTOR_GAP_S = 30 * 60   # a stored-snapshot interval longer than this is a collector gap
+COST_WEEK_NOTE = (
+    "The same $ per 1M as the full-history chart, for the week picked above (reset to reset), in 1-hour bins: the change in "
+    "the product's cents between stored 5-minute snapshots divided by the included-allowance tokens in billing events over "
+    "the same intervals (credits and paid on-demand are never counted). Hours under 1M tokens are skipped. A line breaks "
+    "where there is no usable hour for about 3 hours, where the collector had a gap (grey), or where the weekly allowance "
+    "was at 100%. The dashed line is the week's average from its reset; paid on-demand points are their own dollars "
+    "divided by their own tokens. Weeks before the first stored 5-minute snapshot have no cost data."
+)
+
+
+def compute_cost_week(model: dict, ws: float, we: float) -> dict:
+    """1-hour $ per 1M bins for one reset-to-reset week [ws, we), from compute_cost_history()'s raw segments."""
+    first = (model or {}).get("first_snap")
+    last = (model or {}).get("last_snap")
+    out: dict = {"start": ws, "end": we, "first_snap": first, "last_snap": last, "bins": {p: [] for p in COST_HIST_PRODUCTS},
+                 "avg": {}, "on_demand": [], "credits": [], "gaps": [], "capped_spans": [], "has_data": False, "reason": ""}
+    if not model or not model.get("segs"):
+        out["reason"] = "No cost data for this week: no stored 5-minute snapshots yet."
+        return out
+    for p in COST_HIST_PRODUCTS:
+        acc: dict = {}
+        for x in model["segs"].get(p, []):
+            mid = (x["a"] + x["b"]) / 2
+            if not (ws <= mid < we):
+                continue
+            bs = datetime.fromtimestamp(mid, TZ).replace(minute=0, second=0, microsecond=0).timestamp()
+            v = acc.setdefault(bs, {"dc": 0.0, "t": 0.0, "a": x["a"], "b": x["b"]})
+            v["dc"] += x["dc"]
+            v["t"] += x["t"]
+            v["a"] = min(v["a"], x["a"])
+            v["b"] = max(v["b"], x["b"])
+            if x["b"] - x["a"] > COST_WEEK_COLLECTOR_GAP_S and p == COST_HIST_PRODUCTS[0]:
+                out["gaps"].append((x["a"], x["b"]))
+        res = []
+        for v in acc.values():
+            if v["t"] < COST_WEEK_MIN_TOKENS or v["dc"] <= 0:
+                continue
+            res.append({"t": (v["a"] + v["b"]) / 2, "tokens": v["t"], "rate": v["dc"] / 100.0 / (v["t"] / 1e6)})
+        res.sort(key=lambda d: d["t"])
+        out["bins"][p] = res
+    for w in model.get("weeks") or []:
+        if abs(w["start"] - ws) < 60:
+            out["avg"] = dict(w["avg"])
+            out["avg_end"] = w["end"]
+    out["on_demand"] = [o for o in model.get("on_demand") or [] if ws <= o["t"] < we]
+    out["credits"] = [(max(a, ws), min(b, we)) for a, b in model.get("credits") or [] if b > ws and a < we]
+    out["capped_spans"] = [(a, b) for a, b in model.get("capped_spans") or [] if b > ws and a < we]
+    out["resets"] = [r_ for r_ in model.get("resets") or [] if ws < r_ < we]
+    out["has_data"] = any(out["bins"][p] for p in COST_HIST_PRODUCTS) or any(v for v in out["avg"].values())
+    if not out["has_data"]:
+        if first and we <= first:
+            out["reason"] = ("No cost data for this week: the collector's 5-minute snapshots only began "
+                             + datetime.fromtimestamp(first, TZ).strftime("%a %b %d, %I:%M %p ET").replace(" 0", " ")
+                             + ", after this week ended.")
+        elif first and ws > (last or first) + 3600:
+            out["reason"] = "No cost data for this week yet."
+        else:
+            out["reason"] = "No cost data for this week: fewer than 1M included tokens in any hour with stored snapshots."
+    return out
+
+
+def chart_cost_week(wm: dict, label: str | None = None):
+    """One-week $ per 1M tokens vs time (dark, app style), or a short 'no cost data' note."""
+    if not wm:
+        return None
+    import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    apply_dark_rc()
+    lab = (label or "").strip()
+    if lab.startswith("This week"):
+        lab = "t" + lab[1:]
+    title = "Cost per 1M tokens, " + lab if lab else "Cost per 1M tokens, selected week"
+    if not wm.get("has_data"):
+        fig, ax = plt.subplots(figsize=(11.4, 1.9))
+        fig.patch.set_facecolor(BG)
+        ax.set_facecolor(BG)
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for sp in ax.spines.values():
+            sp.set_visible(False)
+        ax.set_title(title)
+        ax.text(0.5, 0.45, wm.get("reason") or "No cost data for this week.", ha="center", va="center",
+                transform=ax.transAxes, fontsize=10, color=FG_DIM, style="italic", wrap=True)
+        fig.tight_layout()
+        return fig
+    ws, we = wm["start"], wm["end"]
+    fig, ax = plt.subplots(figsize=(11.4, 4.2))
+    fig.patch.set_facecolor(BG)
+    ax.set_facecolor(BG)
+
+    def D(e):
+        return mdates.date2num(datetime.fromtimestamp(e, TZ))
+
+    col_bot, col_build = STACK_COLORS["grok-bot"], STACK_COLORS["grok-build"]
+    bot, build = wm["bins"]["grok-bot"], wm["bins"]["grok-build"]
+    avg = wm.get("avg") or {}
+    vals = [b["rate"] for b in bot + build] + [o["rate"] for o in wm["on_demand"]] + [v for v in avg.values() if v]
+    ymax = max(vals) * 1.2 if vals else 1.0
+    ax.set_ylim(0, ymax)
+    ax.set_xlim(D(ws), D(we))
+    ax.grid(True, alpha=0.35)
+    ax.set_axisbelow(True)
+    for a, b in wm["credits"]:
+        ax.axvspan(D(a), D(b), color=EXTRA_CREDIT_COLOR, alpha=0.18, lw=0, zorder=1)
+    for a, b in wm["gaps"]:
+        ax.axvspan(D(a), D(b), color="#8a8d99", alpha=0.16, lw=0, zorder=1)
+    first = wm.get("first_snap")
+    if first and ws < first < we:
+        ax.axvspan(D(ws), D(first), color="#ffffff", alpha=0.035, lw=0, zorder=1)
+        ax.text(D((ws + first) / 2), ymax * 0.62,
+                "No 5-minute snapshots before\n" + datetime.fromtimestamp(first, TZ).strftime("%a %b %d, %I:%M %p ET").replace(" 0", " ")
+                + ";\nonly the week average is known here", ha="center", va="center", fontsize=8, color=FG_DIM, style="italic")
+    avg_col = "#c7c9f5"
+    ax_end = min(we, wm.get("avg_end") or we)
+    if avg.get("grok-bot"):
+        ax.plot([D(ws), D(ax_end)], [avg["grok-bot"]] * 2, color=avg_col, lw=2.0, ls=(0, (6, 3)), zorder=3)
+        ax.text(D(ws) + 0.08, avg["grok-bot"] + ymax * 0.015, "Bot week avg $%.3f" % avg["grok-bot"], ha="left", va="bottom",
+                fontsize=7.5, color=avg_col, fontweight="bold", zorder=7, bbox=dict(facecolor=BG, edgecolor="none", alpha=0.75, pad=1.0))
+    if avg.get("grok-build"):
+        ax.plot([D(ws), D(ax_end)], [avg["grok-build"]] * 2, color=col_build, lw=1.4, ls=(0, (1.5, 2.5)), alpha=0.8, zorder=3)
+    last = wm.get("last_snap")
+    if last and ws < last < we - 3600:
+        ax.axvline(D(last), color=FG_DIM, ls=":", lw=0.9, zorder=2)
+        ax.text(D(last) + 0.04, ymax * 0.97, "latest data", ha="left", va="top", fontsize=7, color=FG_DIM, zorder=7)
+
+    def breaks_between(p, q):
+        return (any(a_ < q["t"] and b_ > p["t"] for a_, b_ in wm["capped_spans"])
+                or any(a_ < q["t"] and b_ > p["t"] for a_, b_ in wm["gaps"]))
+
+    def plot_binned(series, color, marker, lw, ms):
+        xs, ys, prev = [], [], None
+        for b in series:
+            if prev is not None and (b["t"] - prev["t"] > COST_WEEK_IDLE_S or breaks_between(prev, b)):
+                ax.plot(xs, ys, color=color, lw=lw, marker=marker, ms=ms, zorder=5)
+                xs, ys = [], []
+            xs.append(D(b["t"]))
+            ys.append(b["rate"])
+            prev = b
+        if xs:
+            ax.plot(xs, ys, color=color, lw=lw, marker=marker, ms=ms, zorder=5)
+
+    plot_binned(build, col_build, "s", 1.3, 3.0)
+    plot_binned(bot, col_bot, "o", 1.8, 3.4)
+    for i, o in enumerate(wm["on_demand"]):
+        xm = D(o["t"])
+        ax.scatter([xm], [o["rate"]], marker="D", s=46, color=EXTRA_PAID_COLOR, edgecolor="white", lw=0.7, zorder=8)
+        ax.annotate(
+            "Paid on-demand (%s): $%.2f for %.1fM tokens = $%.2f/1M" % (display_name(o["product"]), o["dollars"], o["tokens"] / 1e6, o["rate"]),
+            xy=(xm, o["rate"]), xytext=(-10, 14 + 12 * (i % 2)), textcoords="offset points",
+            ha="right", va="bottom", fontsize=7.5, color=EXTRA_PAID_COLOR, zorder=9)
+    ax.set_ylabel("$ per 1M tokens (included allowance)")
+    ax.set_title(title)
+    ax.xaxis.set_major_locator(mdates.DayLocator(tz=TZ))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%a\n%b %d", tz=TZ))
+    ax.xaxis.set_minor_locator(mdates.HourLocator(byhour=(6, 12, 18), tz=TZ))
+    ax.set_xlabel("Date (ET); tick = midnight; the axis runs from this week's reset to the next")
+    handles = []
+    if bot:
+        handles.append(Line2D([], [], color=col_bot, lw=1.8, marker="o", ms=4, label="Grok Bot, 1-hour bins"))
+    if build:
+        handles.append(Line2D([], [], color=col_build, lw=1.3, marker="s", ms=4, label="Grok Build, 1-hour bins"))
+    if avg.get("grok-bot"):
+        handles.append(Line2D([], [], color=avg_col, lw=2.0, ls=(0, (6, 3)), label="Grok Bot week average"))
+    if avg.get("grok-build"):
+        handles.append(Line2D([], [], color=col_build, lw=1.4, ls=(0, (1.5, 2.5)), label="Grok Build week average"))
+    if wm["on_demand"]:
+        handles.append(Line2D([], [], color=EXTRA_PAID_COLOR, lw=0, marker="D", ms=6, markeredgecolor="white", label="Paid on-demand"))
+    if wm["credits"]:
+        handles.append(Patch(facecolor=EXTRA_CREDIT_COLOR, alpha=0.35, label="Free credits period"))
+    if wm["gaps"]:
+        handles.append(Patch(facecolor="#8a8d99", alpha=0.35, label="Collector gap"))
+    if handles:
+        legend_above(ax, handles, max_cols=4)
+    for a, b in wm["credits"]:
+        ax.text(D((a + b) / 2), ymax * 0.02, "Free credits\n" + datetime.fromtimestamp(a, TZ).strftime("%b %d %I:%M %p").replace(" 0", " ")
+                + " -\n" + datetime.fromtimestamp(b, TZ).strftime("%b %d %I:%M %p ET").replace(" 0", " "),
+                ha="center", va="bottom", fontsize=7, color=EXTRA_CREDIT_COLOR, zorder=7)
+    fig.tight_layout()
+    return fig
+
+
+
+def cost_week_figure(ctx: dict):
+    """The one-week cost chart for the week the ctx shows (None when there is no cost history store at all)."""
+    ch = ctx.get("cost_history") or {}
+    ws, we = ctx.get("wstart"), ctx.get("wend")
+    if not ch or ws is None or we is None:
+        return None
+    return chart_cost_week(compute_cost_week(ch, ws.timestamp(), we.timestamp()), ctx.get("week_label"))
 
 
 def weekly_product_rates(live, week_tokens: dict) -> dict:
@@ -5972,6 +6173,7 @@ small,.dim{{color:{FG_DIM}}}
 <h2>This week's budget</h2>
 {est}
 {img_tag(ctx['png_week']) if ctx.get('png_week') else ''}
+{('<h2>Cost per 1M tokens, ' + e(ctx.get('week_label') or 'selected week') + '</h2><p class=note>' + e(COST_WEEK_NOTE) + '</p>' + img_tag(ctx['png_costweek'])) if ctx.get('png_costweek') else ''}
 {('<h2>Cost per 1M tokens, full history</h2><p class=note>' + e(COST_HIST_NOTE) + '</p>' + img_tag(ctx['png_cost'])) if ctx.get('png_cost') else ''}
 {models_html}
 <table><tr><th>Product</th><th>Tokens this week</th><th>Token share</th><th>Weekly included $</th><th>Share of weekly budget</th></tr>{''.join(rows)}</table>
@@ -6506,6 +6708,8 @@ def write_outputs(ctx: dict) -> None:
         (OUT_DIR / "chart-cached-share.png").write_bytes(ctx["png_cached"])
     if ctx.get("png_cost"):
         (OUT_DIR / "chart-cost-per-1m-history.png").write_bytes(ctx["png_cost"])
+    if ctx.get("png_costweek"):
+        (OUT_DIR / "chart-cost-per-1m-week.png").write_bytes(ctx["png_costweek"])
     cache = ctx.get("cache_stats") or {}
     if cache.get("products"):
         write_csv(OUT_DIR / "cached-input-week.csv", [
@@ -7179,7 +7383,13 @@ def render_pngs(ctx: dict) -> None:
         log(f"  cost history chart failed: {type(ex).__name__}")
         fig_cost = None
     ctx["png_cost"] = fig_to_png(fig_cost) if fig_cost else b""
-    for fig in (fig_week, fig_daily, fig_dollars, fig_cached, fig_cost):
+    fig_costweek = None
+    try:
+        fig_costweek = cost_week_figure(ctx)
+    except Exception as ex:
+        log(f"  cost week chart failed: {type(ex).__name__}")
+    ctx["png_costweek"] = fig_to_png(fig_costweek) if fig_costweek else b""
+    for fig in (fig_week, fig_daily, fig_dollars, fig_cached, fig_cost, fig_costweek):
         if fig is not None:
             plt.close(fig)
     try:
@@ -7466,6 +7676,234 @@ def self_test_current_rate(store_path: Path | None = None) -> tuple[bool, str]:
     return True, detail
 
 
+def self_test_week_switch(store_path: Path) -> tuple[bool, str]:
+    """Hidden Tk check (never shown, never the real settings file): build the real window from a store copy, then walk
+    the week selector and confirm the one-week cost chart redraws for each selected week."""
+    import tempfile
+    import shutil
+    import types
+    import tkinter as tk
+    if SETTINGS_FILE.resolve() == _default_settings_path().resolve():
+        return False, "refusing to use the real settings path (pass --settings-file)"
+    store_path = Path(store_path)
+    if not store_path.is_file():
+        return False, f"store not found: {store_path}"
+    tmp = Path(tempfile.mkdtemp(prefix="gu-weekswitch-"))
+    problems: list[str] = []
+    notes: list[str] = []
+    orig_tk = tk.Tk
+
+    class HiddenTk(orig_tk):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.withdraw()
+            try:
+                self.attributes("-alpha", 0)
+            except Exception:
+                pass
+
+    app = None
+    try:
+        work = tmp / "usage.sqlite"
+        shutil.copy(store_path, work)
+        _set_state_dir_for_test(tmp)
+        args = types.SimpleNamespace(days=30, no_api=True, no_live=True, no_prompt=True, csv=None, force_fetch=False,
+                                     test_refreshes=0, screenshot=None, open=False, setup_live=False)
+        ctx = collect_data(args, skip_network=True, store_path=work)
+        weeks = ctx.get("history_weeks") or []
+        if len(weeks) < 2:
+            return False, "store copy has fewer than two stored weeks"
+        tk.Tk = HiddenTk
+        try:
+            app = UsageApp(args, ctx=ctx)
+        finally:
+            tk.Tk = orig_tk
+        app.root.update_idletasks()
+
+        rec: list = []
+        real_chart = chart_cost_week
+
+        def recording_chart(wm, label=None):
+            fig = real_chart(wm, label)
+            if fig is not None:
+                rec.append({"title": fig.axes[0].get_title(), "texts": " ".join(t.get_text() for t in fig.axes[0].texts),
+                            "start": wm.get("start"), "has_data": wm.get("has_data")})
+            return fig
+
+        def shown_images():
+            return [it for it in app._canvases if it.get("widget") is not None and it["widget"].master is app.costweek_host]
+
+        globals()["chart_cost_week"] = recording_chart
+
+        order = list(app.body.pack_slaves())
+        ix = lambda w: order.index(w) if w in order else -1
+        if not (0 <= ix(app.week_host) < ix(app.costweek_title) < ix(app.costweek_note) < ix(app.costweek_host)
+                < ix(app.cost_title) < ix(app.cost_host) < ix(app.models_title)):
+            problems.append("section order is not week budget, one-week cost, full history, models")
+        seen = []
+        keys = [w["key"] for w in weeks]
+        for key in [keys[0]] + keys[1:] + [keys[0]]:
+            n0 = len(rec)
+            app._select_week(key)
+            app.root.update_idletasks()
+            w = next(x for x in weeks if x["key"] == key)
+            if len(rec) != n0 + 1 or len(shown_images()) != 1:
+                problems.append(f"one-week cost chart not redrawn once for {w['label']} ({len(rec) - n0} draws, {len(shown_images())} images)")
+                continue
+            title, texts = rec[-1]["title"], rec[-1]["texts"]
+            lab = w["label"]
+            lab = ("t" + lab[1:]) if lab.startswith("This week") else lab
+            if lab not in title:
+                problems.append(f"title for {w['label']} was '{title}'")
+            if len(app.costweek_host.winfo_children()) != 1:
+                problems.append("stale chart widgets for " + w["label"])
+            seen.append(("no data" if "No cost data" in texts else "chart") + ":" + w["label"][:12])
+        if not any(x.startswith("no data") for x in seen) or not any(x.startswith("chart") for x in seen):
+            problems.append("expected both chart weeks and no-data weeks in the store")
+        notes.append("walked " + ", ".join(seen))
+        # a refresh-style repopulate keeps the selected week's chart
+        app._select_week(keys[1])
+        app.populate(apply_history_view(app._base_ctx or ctx, keys[1]))
+        app.root.update_idletasks()
+        if not rec or weeks[1]["label"] not in rec[-1]["title"] or len(shown_images()) != 1:
+            problems.append("repopulate lost the selected week")
+    finally:
+        tk.Tk = orig_tk
+        if "real_chart" in locals():
+            globals()["chart_cost_week"] = real_chart
+        if app is not None:
+            try:
+                app.root.destroy()
+            except Exception:
+                pass
+        shutil.rmtree(tmp, ignore_errors=True)
+    if problems:
+        return False, "failed: " + "; ".join(problems)
+    return True, "ok: " + "; ".join(notes)
+
+
+def self_test_cost_week(store_path: Path | None = None, out_dir: Path | None = None) -> tuple[bool, str]:
+    """No window: check the one-week $ per 1M chart (1-hour bins, week selection, gaps, no-data note) on made-up
+    stores, then on a copy of a real store (PNGs go to out_dir when given)."""
+    base = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp()
+    wk = datetime(2026, 12, 8, 1, 39, 39, tzinfo=timezone.utc).timestamp()
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+    problems: list[str] = []
+
+    def check(name, cond):
+        if not cond:
+            problems.append(name)
+
+    def make(snaps, events):
+        c = sqlite3.connect(":memory:")
+        c.row_factory = sqlite3.Row
+        c.executescript(
+            "CREATE TABLE weekly_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, fetched_at TEXT, resets_at TEXT,"
+            " used_cents REAL, budget_cents REAL, pct REAL, week_start TEXT, week_end TEXT, by_product_json TEXT);"
+            "CREATE TABLE events (billing_item_id TEXT PRIMARY KEY, event_epoch REAL, product TEXT, usage_type TEXT,"
+            " tokens REAL, contracted REAL);"
+        )
+        for (t, ws, bot, used) in snaps:
+            c.execute("INSERT INTO weekly_snapshots(fetched_at, used_cents, budget_cents, week_start, week_end, by_product_json) VALUES (?,?,?,?,?,?)",
+                      (iso(t), used, 55395.0, iso(ws), iso(ws + 7 * 86400), json.dumps({"grok-bot": bot} if bot is not None else {})))
+        for i, (t, prod, ut, tk, usd) in enumerate(events):
+            c.execute("INSERT INTO events VALUES (?,?,?,?,?,?)", (f"e{i}", t, prod, ut, tk, usd))
+        return c
+
+    def steady(hours, start=0, cents=30, tok=1_000_000, ws=wk, bot0=0):
+        n = int(hours * 12)
+        snaps = [(base + (start + i * 5 / 60) * 3600, ws, bot0 + cents * i, 1000 + cents * i) for i in range(n + 1)]
+        events = [(base + (start + (i * 5 - 2) / 60) * 3600, "grok-bot", "included", tok, 0) for i in range(1, n + 1)]
+        return snaps, events
+
+    W = 7 * 86400
+    # 1. steady $0.30 per 1M in 1-hour bins, on_demand and credits inside the week
+    s, e = steady(9)
+    e = e + [(base + 3600, "grok-bot", "credits", 50_000_000, 0), (base + 7200, "grok-bot", "on_demand", 9_000_000, 5.0)]
+    m = compute_cost_history(make(s, e))
+    wm = compute_cost_week(m, wk, wk + W)
+    bins = wm["bins"]["grok-bot"]
+    check("hourly bins (8-10)", 8 <= len(bins) <= 10)
+    check("bin rate 0.30", bins and all(abs(b["rate"] - 0.30) < 1e-9 for b in bins))
+    check("bin tokens 12M", bins and all(abs(b["tokens"] - 12_000_000) < 1 for b in bins[1:-1]))
+    check("week avg 0.30", abs((wm["avg"].get("grok-bot") or 0) - 0.30) < 1e-9)
+    check("on-demand + credits in week", len(wm["on_demand"]) == 1 and len(wm["credits"]) == 1)
+    check("has data", wm["has_data"])
+    # 2. thin hours skipped (600k tokens per hour)
+    s, e = steady(3, tok=50_000, cents=1)
+    check("thin hours skipped", not compute_cost_week(compute_cost_history(make(s, e)), wk, wk + W)["bins"]["grok-bot"])
+    # 3. two weeks: each selected week shows only its own bins and average
+    ws2 = base + 5.25 * 3600
+    s1, e1 = steady(5)
+    s2, e2 = steady(5, start=5.5, ws=ws2, cents=60)
+    m = compute_cost_history(make(s1 + s2, e1 + e2))
+    w1 = compute_cost_week(m, wk, ws2)
+    w2 = compute_cost_week(m, ws2, ws2 + W)
+    check("week 1 rate 0.30 only", w1["bins"]["grok-bot"] and all(abs(b["rate"] - 0.30) < 1e-9 for b in w1["bins"]["grok-bot"]))
+    check("week 2 rate 0.60 only", w2["bins"]["grok-bot"] and all(abs(b["rate"] - 0.60) < 1e-9 for b in w2["bins"]["grok-bot"]))
+    check("week averages follow selection", abs(w1["avg"]["grok-bot"] - 0.30) < 1e-9 and abs(w2["avg"]["grok-bot"] - 0.60) < 1e-9)
+    check("bins stay inside the week", all(wk <= b["t"] < ws2 for b in w1["bins"]["grok-bot"]))
+    # 4. before snapshots began: no-data note and a short figure
+    old = compute_cost_week(m, wk - 14 * 86400, wk - 7 * 86400)
+    check("old week no data", not old["has_data"] and old["reason"].startswith("No cost data for this week"))
+    fo = chart_cost_week(old, "Nov 9 – Nov 16, 2026")
+    check("no-data figure", fo is not None and fo.get_size_inches()[1] < 3)
+    if fo is not None:
+        check("no-data text", any("No cost data" in t.get_text() for t in fo.axes[0].texts))
+        plt.close(fo)
+    # 5. a collector gap over 30 minutes breaks the line and is shaded; $ signs are literal
+    sa, ea = steady(4)
+    sb, eb = steady(4, start=11, bot0=5000)
+    m = compute_cost_history(make(sa + sb, ea + eb))
+    wm = compute_cost_week(m, wk, wk + W)
+    check("gap recorded", len(wm["gaps"]) == 1)
+    fig = chart_cost_week(wm, "This week (Dec 8 – Dec 15, 2026)")
+    check("chart drawn", fig is not None)
+    if fig is not None:
+        bot_lines = [ln for ln in fig.axes[0].lines if ln.get_marker() == "o"]
+        check("gap breaks the line", len(bot_lines) == 2)
+        png = fig_to_png(fig)
+        check("png bytes", png[:8] == b"\x89PNG\r\n\x1a\n")
+        from matplotlib.text import Text
+        dollars = [t for t in fig.findobj(Text) if "$" in (t.get_text() or "")]
+        check("dollar texts present", len(dollars) > 0)
+        check("mathtext off", all((hasattr(t, "get_parse_math") and not t.get_parse_math()) or "\\$" in t.get_text() for t in dollars))
+        check("title follows week label", "this week (Dec 8" in fig.axes[0].get_title())
+        plt.close(fig)
+    check("empty model", not compute_cost_week({}, wk, wk + W)["has_data"])
+    if problems:
+        return False, "failed: " + ", ".join(problems)
+    detail = "synthetic checks passed"
+    if store_path is not None:
+        store_path = Path(store_path)
+        if not store_path.is_file():
+            return False, f"store not found: {store_path}"
+        src = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+        src.row_factory = sqlite3.Row
+        m = compute_cost_history(src)
+        src.close()
+        if not m or not m.get("resets"):
+            return False, "real store gave no cost history"
+        parts, last_png = [], None
+        starts = list(m["resets"]) + [m["resets"][0] - 7 * 86400]
+        for st in sorted(starts):
+            wm = compute_cost_week(m, st, st + 7 * 86400)
+            fig = chart_cost_week(wm, datetime.fromtimestamp(st, TZ).strftime("Week of %b %d"))
+            if fig is None:
+                return False, "no figure for week " + str(st)
+            png = fig_to_png(fig)
+            plt.close(fig)
+            parts.append("%s %s" % (datetime.fromtimestamp(st, TZ).strftime("%b %d"),
+                                    ("%d Bot/%d Build bins" % (len(wm["bins"]["grok-bot"]), len(wm["bins"]["grok-build"]))) if wm["has_data"] else "no data"))
+            if out_dir is not None:
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                (Path(out_dir) / ("cost-week-" + datetime.fromtimestamp(st, TZ).strftime("%Y%m%d") + ".png")).write_bytes(png)
+        detail += "; real store weeks: " + ", ".join(parts)
+        if out_dir is not None:
+            detail += f"; wrote cost-week-*.png in {out_dir}"
+    return True, detail
+
+
 def self_test_cost_history(store_path: Path | None = None, out_dir: Path | None = None) -> tuple[bool, str]:
     """No window: check the full-history $ per 1M chart data and drawing on made-up stores,
     then on a copy of a real store (a PNG goes to out_dir when given)."""
@@ -7489,7 +7927,7 @@ def self_test_cost_history(store_path: Path | None = None, out_dir: Path | None 
         )
         for (t, ws, bot, used) in snaps:
             c.execute("INSERT INTO weekly_snapshots(fetched_at, used_cents, budget_cents, week_start, week_end, by_product_json) VALUES (?,?,?,?,?,?)",
-                      (iso(t), used, 55395.0, iso(ws), iso(ws + 7 * 86400), json.dumps({"grok-bot": bot})))
+                      (iso(t), used, 55395.0, iso(ws), iso(ws + 7 * 86400), json.dumps({"grok-bot": bot} if bot is not None else {})))
         for i, (t, prod, ut, tk, usd) in enumerate(events):
             c.execute("INSERT INTO events VALUES (?,?,?,?,?,?)", (f"e{i}", t, prod, ut, tk, usd))
         return c
@@ -7541,6 +7979,12 @@ def self_test_cost_history(store_path: Path | None = None, out_dir: Path | None 
         check("dollar texts present", len(dollars) > 0)
         check("mathtext off", all((hasattr(t, "get_parse_math") and not t.get_parse_math()) or "\\$" in t.get_text() for t in dollars))
         plt.close(fig)
+    # 5b. a stray snapshot with no by-product split (collector hiccup) is ignored, not read as a drop to zero
+    s, e = steady(6)
+    s = [(t, w, (None if i == 40 else b), u) for i, (t, w, b, u) in enumerate(s)]
+    m = compute_cost_history(make(s, e))
+    check("stray empty split ignored", m["weeks"] and abs(m["weeks"][0]["avg"]["grok-bot"] - 0.30) < 0.02
+          and all(0.2 < b["rate"] < 0.45 for b in m["products"]["grok-bot"]["bins"]))
     # 6. too little data
     check("empty store", compute_cost_history(make([], [])) == {})
     check("no chart for empty", chart_cost_history({}) is None)
@@ -7714,8 +8158,10 @@ def self_test_week_history(store_path: Path, out_dir: Path) -> tuple[bool, str]:
             if not (card.get("used_pct") or 0) > 0:
                 return False, "token-only week token estimate was zero"
             enote = card.get("estimate_note") or ""
-            if "Nov 23" not in enote or "This week" not in enote:
-                return False, f"estimate note missing calibration weeks: {enote!r}"
+            cal_labels = list(((ctx.get("included_estimate_cal") or {}).get("week_labels")) or [])
+            missing = [lab for lab in cal_labels if lab not in enote]
+            if not cal_labels or missing or "official weeks" not in enote or "Nov 23" not in enote:
+                return False, f"estimate note does not name the calibration weeks actually used ({cal_labels}): {enote!r}"
             if card.get("recorded"):
                 return False, "token estimate was stored as official"
             if (view.get("week") or {}).get("y_unit") != "tokens":
@@ -8596,6 +9042,13 @@ class UsageApp:
         self.week_host = ttk.Frame(self.body)
         self.week_host.pack(fill="x", pady=4, **pad)
 
+        self.costweek_title = ttk.Label(self.body, text="Cost per 1M tokens, selected week", style="Title.TLabel")
+        self.costweek_title.pack(anchor="w", pady=(12, 2), **pad)
+        self.costweek_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100, text=COST_WEEK_NOTE)
+        self.costweek_note.pack(fill="x", **pad)
+        self.costweek_host = ttk.Frame(self.body)
+        self.costweek_host.pack(fill="x", pady=4, **pad)
+
         self.cost_title = ttk.Label(self.body, text="Cost per 1M tokens, full history", style="Title.TLabel")
         self.cost_title.pack(anchor="w", pady=(12, 2), **pad)
         self.cost_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100, text=COST_HIST_NOTE)
@@ -8689,6 +9142,7 @@ class UsageApp:
             self.cache_title, self.cache_tiles, self.cache_note,
             self.hist_row, self.week_title, self.history_note, self.week_note,
             self.target_row, self.week_host,
+            self.costweek_title, self.costweek_note, self.costweek_host,
             self.cost_title, self.cost_note, self.cost_host,
             self.models_title, self.models_note, self.model_tree, self.tree,
             self.daily_host, self.sources_label,
@@ -9308,6 +9762,14 @@ class UsageApp:
         dpd = ctx.get("dollars_per_day") or {}
         if dpd.get("has_included") or dpd.get("ondemand_total"):
             self._draw_fig(chart_dollars_per_day(dpd), self.daily_host)
+        costweek_fig = None
+        try:
+            costweek_fig = cost_week_figure(ctx)
+            if costweek_fig is not None:
+                self._draw_fig(costweek_fig, self.costweek_host)
+        except Exception as ex:
+            log(f"  cost week chart failed: {type(ex).__name__}")
+            costweek_fig = None
         cost_fig = None
         try:
             cost_fig = chart_cost_history(ctx.get("cost_history") or {})
@@ -9352,6 +9814,9 @@ class UsageApp:
             self.week_note: bool((self.week_note.cget("text") or "").strip()),
             self.target_row: bool(self._daily_target) and not viewing_past,
             self.week_host: bool(model.get("buckets")),
+            self.costweek_title: costweek_fig is not None,
+            self.costweek_note: costweek_fig is not None,
+            self.costweek_host: costweek_fig is not None,
             self.cost_title: cost_fig is not None,
             self.cost_note: cost_fig is not None,
             self.cost_host: cost_fig is not None,
@@ -10308,6 +10773,10 @@ def parse_args() -> argparse.Namespace:
                     help="No-window check of past-week views against a usage store; write chart PNGs to OUT_DIR and exit.")
     ap.add_argument("--test-cost-history", metavar="OUT_DIR",
                     help="No-window check of the full-history $ per 1M chart on made-up data (and on --store when given); writes the PNG to OUT_DIR, then exit.")
+    ap.add_argument("--test-cost-week", metavar="OUT_DIR",
+                    help="No-window check of the one-week $ per 1M chart on made-up data (and on --store when given); writes PNGs to OUT_DIR, then exit.")
+    ap.add_argument("--test-week-switch", action="store_true",
+                    help="Hidden Tk check that the one-week cost chart follows the week selector, using --store and --settings-file, then exit.")
     ap.add_argument("--test-current-rate", action="store_true",
                     help="No-window check of the 15-minute current rate on made-up data (and on --store when given), then exit.")
     ap.add_argument("--store", help="SQLite usage store for --test-week-history (a copy is used; the file is not modified).")
@@ -10356,6 +10825,21 @@ def main() -> int:
         except Exception as ex:
             ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
         log("Cost history self-test: " + detail)
+        return 0 if ok else 1
+    if getattr(args, "test_week_switch", False):
+        try:
+            ok, detail = self_test_week_switch(Path(args.store)) if args.store else (False, "--store is required")
+        except Exception as ex:
+            crash_log("week switch self-test", ex)
+            ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
+        log("Week switch self-test: " + detail)
+        return 0 if ok else 1
+    if getattr(args, "test_cost_week", None):
+        try:
+            ok, detail = self_test_cost_week(Path(args.store) if args.store else None, Path(args.test_cost_week))
+        except Exception as ex:
+            ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
+        log("Cost week self-test: " + detail)
         return 0 if ok else 1
     if getattr(args, "test_current_rate", False):
         try:
