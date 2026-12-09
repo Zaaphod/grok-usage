@@ -5087,6 +5087,304 @@ def add_current_rate_boxes(eff: dict, cur: dict | None) -> None:
             eff["boxes"].append({"title": title, "value": "week just reset", "sub": ""})
 
 
+# ---- Cost per 1M tokens, full history (live from the store; grows by itself) ------------
+COST_HIST_BIN_H = 3                   # hours per bin (ET-aligned)
+COST_HIST_MIN_TOKENS = 2_000_000      # skip bins with fewer included tokens than this
+COST_HIST_GAP_S = 6.5 * 3600          # break the line across a data gap longer than this
+COST_HIST_PRODUCTS = ("grok-bot", "grok-build")
+COST_HIST_NOTE = (
+    "Each point is a 3-hour bin: the change in the product's cents between stored 5-minute snapshots divided by the "
+    "included-allowance tokens in billing events over the same intervals (credits and paid on-demand are never counted). "
+    "Bins under 2M tokens are skipped, and a line breaks where there is no data for about 6 hours or the weekly "
+    "allowance was at 100%. Dashed lines are each week's average from its reset (the week box above); paid on-demand "
+    "points are their own dollars divided by their own tokens."
+)
+
+
+_cost_hist_cache: dict = {}
+
+
+def compute_cost_history(conn, use_cache: bool = False) -> dict:
+    """$ per 1M tokens over the whole stored history, built live from the store.
+
+    Same method as the current rate: for each pair of consecutive snapshots of the
+    same reset week, the product's change in cents divided by the included-allowance
+    tokens in billing events between the two snapshot times. Intervals that end at
+    100% of the weekly allowance are left out. Returns {} when there is too little data.
+    """
+    import bisect
+    key = None
+    if use_cache:
+        try:
+            key = tuple(conn.execute(
+                "SELECT (SELECT COUNT(*) FROM weekly_snapshots), (SELECT MAX(id) FROM weekly_snapshots), "
+                "(SELECT COUNT(*) FROM events), (SELECT MAX(event_epoch) FROM events), "
+                "(SELECT SUM(used_cents) FROM weekly_snapshots)").fetchone())
+            if _cost_hist_cache.get("key") == key:
+                return _cost_hist_cache["value"]
+        except Exception:
+            key = None
+    value = _compute_cost_history(conn)
+    if key is not None:
+        _cost_hist_cache["key"] = key
+        _cost_hist_cache["value"] = value
+    return value
+
+
+def _compute_cost_history(conn) -> dict:
+    import bisect
+    rows = conn.execute(
+        "SELECT id, fetched_at, week_start, week_end, used_cents, budget_cents, by_product_json "
+        "FROM weekly_snapshots ORDER BY id"
+    ).fetchall()
+    snaps = []
+    for r in rows:
+        fe = _parse_ts(r["fetched_at"])
+        ws = _parse_ts(r["week_start"])
+        if fe is None or ws is None:
+            continue
+        try:
+            by = json.loads(r["by_product_json"] or "{}") or {}
+        except (TypeError, ValueError):
+            by = {}
+        budget = float(r["budget_cents"] or 0)
+        used = float(r["used_cents"] or 0)
+        snaps.append({
+            "fe": fe.timestamp(), "ws": ws.timestamp(),
+            "we": (_parse_ts(r["week_end"]).timestamp() if _parse_ts(r["week_end"]) else None),
+            "by": by, "capped": bool(budget) and used >= budget - 0.5, "used": used, "budget": budget,
+        })
+    snaps.sort(key=lambda s: s["fe"])
+    if len(snaps) < 2:
+        return {}
+    cum: dict = {}
+    for p in COST_HIST_PRODUCTS:
+        eps, cs, run = [], [], 0.0
+        for r in conn.execute(
+            "SELECT event_epoch, tokens FROM events WHERE product = ? AND LOWER(COALESCE(usage_type, '')) = 'included' "
+            "ORDER BY event_epoch", (p,)
+        ):
+            run += float(r["tokens"] or 0)
+            eps.append(float(r["event_epoch"]))
+            cs.append(run)
+        cum[p] = (eps, cs)
+
+    def tok_to(p, t):
+        eps, cs = cum[p]
+        i = bisect.bisect_right(eps, t)
+        return cs[i - 1] if i else 0.0
+
+    segs = {p: [] for p in COST_HIST_PRODUCTS}
+    capped_spans = []
+    for a, b in zip(snaps, snaps[1:]):
+        if abs(a["ws"] - b["ws"]) >= 2:
+            continue
+        if b["capped"]:
+            capped_spans.append((a["fe"], b["fe"]))
+            continue
+        for p in COST_HIST_PRODUCTS:
+            dc = float(b["by"].get(p) or 0) - float(a["by"].get(p) or 0)
+            if dc < 0:
+                continue
+            segs[p].append({"a": a["fe"], "b": b["fe"], "dc": dc, "t": tok_to(p, b["fe"]) - tok_to(p, a["fe"])})
+    resets = sorted({s["ws"] for s in snaps})
+    out: dict = {"first_snap": snaps[0]["fe"], "last_snap": snaps[-1]["fe"], "resets": resets, "products": {}}
+
+    def bin_series(p):
+        acc: dict = {}
+        for x in segs[p]:
+            mid = (x["a"] + x["b"]) / 2
+            dt = datetime.fromtimestamp(mid, TZ)
+            bs = dt.replace(hour=dt.hour - dt.hour % COST_HIST_BIN_H, minute=0, second=0, microsecond=0).timestamp()
+            wk = sum(1 for r_ in resets if r_ <= mid)
+            v = acc.setdefault((bs, wk), {"dc": 0.0, "t": 0.0, "a": x["a"], "b": x["b"]})
+            v["dc"] += x["dc"]
+            v["t"] += x["t"]
+            v["a"] = min(v["a"], x["a"])
+            v["b"] = max(v["b"], x["b"])
+        res = []
+        for v in acc.values():
+            if v["t"] < COST_HIST_MIN_TOKENS or v["dc"] <= 0:
+                continue
+            res.append({"t": (v["a"] + v["b"]) / 2, "tokens": v["t"], "rate": v["dc"] / 100.0 / (v["t"] / 1e6)})
+        res.sort(key=lambda d: d["t"])
+        return res
+
+    for p in COST_HIST_PRODUCTS:
+        out["products"][p] = {"bins": bin_series(p)}
+    # week averages: from each reset to the last snapshot below 100%
+    weeks = []
+    last_ws = resets[-1]
+    for w in resets:
+        ss = [s for s in snaps if abs(s["ws"] - w) < 2]
+        ok = [s for s in ss if not s["capped"]]
+        if not ok:
+            continue
+        lp = ok[-1]
+        end = (ss[-1]["we"] or lp["fe"]) if w != last_ws else lp["fe"]
+        d = {}
+        for p in COST_HIST_PRODUCTS:
+            cents = float(lp["by"].get(p) or 0)
+            t = tok_to(p, lp["fe"]) - tok_to(p, w)
+            d[p] = (cents / 100.0 / (t / 1e6)) if (t > 1_000_000 and cents > 0) else None
+        weeks.append({"start": w, "end": end, "avg": d})
+    out["weeks"] = weeks
+    # paid on-demand points: each run of on_demand events (same product, under 24 h apart)
+    pts, grp = [], []
+    for r in conn.execute(
+        "SELECT event_epoch, product, tokens, contracted FROM events WHERE LOWER(COALESCE(usage_type, '')) = 'on_demand' "
+        "AND product IN ('grok-bot', 'grok-build') ORDER BY product, event_epoch"
+    ):
+        e = (float(r["event_epoch"]), r["product"], float(r["tokens"] or 0), float(r["contracted"] or 0))
+        if grp and e[1] == grp[-1][1] and e[0] - grp[-1][0] < 24 * 3600:
+            grp.append(e)
+        else:
+            if grp:
+                pts.append(grp)
+            grp = [e]
+    if grp:
+        pts.append(grp)
+    out["on_demand"] = []
+    for g in pts:
+        t = sum(e[2] for e in g)
+        usd = sum(e[3] for e in g)
+        if t >= COST_HIST_MIN_TOKENS / 2 and usd > 0 and g[-1][0] >= resets[0]:
+            out["on_demand"].append({
+                "product": g[0][1], "t": (g[0][0] + g[-1][0]) / 2, "tokens": t, "dollars": usd,
+                "rate": usd / (t / 1e6),
+            })
+    # free credit-pool periods: runs of credits events less than 24 hours apart
+    cred, cur = [], None
+    for r in conn.execute(
+        "SELECT event_epoch FROM events WHERE LOWER(COALESCE(usage_type, '')) = 'credits' ORDER BY event_epoch"
+    ):
+        e = float(r["event_epoch"])
+        if cur and e - cur[1] < 24 * 3600:
+            cur[1] = e
+        else:
+            cur = [e, e]
+            cred.append(cur)
+    out["credits"] = [(a, b) for a, b in cred]
+    out["capped_spans"] = capped_spans
+    if not any(out["products"][p]["bins"] for p in COST_HIST_PRODUCTS) and not weeks:
+        return {}
+    return out
+
+
+def chart_cost_history(model: dict):
+    """Grok Bot / Grok Build $ per 1M tokens over the whole stored history (dark, app style)."""
+    if not model or not any((model.get("products") or {}).get(p, {}).get("bins") for p in COST_HIST_PRODUCTS):
+        return None
+    import matplotlib.dates as mdates
+    from matplotlib.lines import Line2D
+    from matplotlib.patches import Patch
+    apply_dark_rc()
+    fig, ax = plt.subplots(figsize=(11.4, 4.6))
+    fig.patch.set_facecolor(BG)
+    ax.set_facecolor(BG)
+
+    def D(e):
+        return mdates.date2num(datetime.fromtimestamp(e, TZ))
+
+    bot = model["products"]["grok-bot"]["bins"]
+    build = model["products"]["grok-build"]["bins"]
+    weeks = model.get("weeks") or []
+    resets = model.get("resets") or []
+    first = model.get("first_snap")
+    last = model.get("last_snap") or first
+    x_lo = resets[0] if resets else first
+    col_bot, col_build = STACK_COLORS["grok-bot"], STACK_COLORS["grok-build"]
+    vals = [b["rate"] for b in bot + build] + [o["rate"] for o in model.get("on_demand") or []]
+    vals += [w["avg"][p] for w in weeks for p in COST_HIST_PRODUCTS if w["avg"].get(p)]
+    ymax = max(vals) * 1.18 if vals else 1.0
+    ax.set_ylim(0, ymax)
+    ax.set_xlim(D(x_lo) - 0.15, D(last) + 0.25)
+    ax.grid(True, alpha=0.35)
+    ax.set_axisbelow(True)
+    # free credit-pool periods
+    for a, b in model.get("credits") or []:
+        ax.axvspan(D(a), D(b), color=EXTRA_CREDIT_COLOR, alpha=0.18, lw=0, zorder=1)
+    # before the first 5-minute snapshot only the week average is known
+    if first and x_lo and first - x_lo > 3600:
+        ax.axvspan(D(x_lo), D(first), color="#ffffff", alpha=0.035, lw=0, zorder=1)
+        ax.text(D((x_lo + first) / 2), ymax * 0.62,
+                "No 5-minute snapshots before\n" + datetime.fromtimestamp(first, TZ).strftime("%a %b %d, %I:%M %p ET").replace(" 0", " ")
+                + ";\nonly the week average is known here",
+                ha="center", va="center", fontsize=8, color=FG_DIM, style="italic")
+    # weekly resets
+    for r_ in resets[1:]:
+        ax.axvline(D(r_), color=FG_DIM, ls="--", lw=1.0, alpha=0.8, zorder=2)
+    # week averages (step lines)
+    avg_col = "#c7c9f5"
+    label_weeks = weeks[-6:]
+    for w in weeks:
+        x0, x1 = D(w["start"]), D(w["end"])
+        if w["avg"].get("grok-bot"):
+            ax.plot([x0, x1], [w["avg"]["grok-bot"]] * 2, color=avg_col, lw=2.0, ls=(0, (6, 3)), zorder=3)
+            if w in label_weeks:
+                ax.text((x0 + x1) / 2, w["avg"]["grok-bot"] + ymax * 0.012, "Bot week avg $%.3f" % w["avg"]["grok-bot"],
+                        ha="center", va="bottom", fontsize=7.5, color=avg_col, fontweight="bold", zorder=7,
+                        bbox=dict(facecolor=BG, edgecolor="none", alpha=0.75, pad=1.0))
+        if w["avg"].get("grok-build"):
+            ax.plot([x0, x1], [w["avg"]["grok-build"]] * 2, color=col_build, lw=1.4, ls=(0, (1.5, 2.5)), alpha=0.8, zorder=3)
+
+    def breaks_between(p, q):
+        return any(p["t"] < b <= q["t"] for b in resets) or any(a_ < q["t"] and b_ > p["t"] for a_, b_ in model.get("capped_spans") or [])
+
+    def plot_binned(series, color, marker, lw, ms):
+        xs, ys, prev = [], [], None
+        for b in series:
+            if prev is not None and (b["t"] - prev["t"] > COST_HIST_GAP_S or breaks_between(prev, b)):
+                ax.plot(xs, ys, color=color, lw=lw, marker=marker, ms=ms, zorder=5)
+                xs, ys = [], []
+            xs.append(D(b["t"]))
+            ys.append(b["rate"])
+            prev = b
+        if xs:
+            ax.plot(xs, ys, color=color, lw=lw, marker=marker, ms=ms, zorder=5)
+
+    plot_binned(build, col_build, "s", 1.5, 3.6)
+    plot_binned(bot, col_bot, "o", 2.0, 4.0)
+    # paid on-demand
+    for i, o in enumerate(model.get("on_demand") or []):
+        xm = D(o["t"])
+        ax.scatter([xm], [o["rate"]], marker="D", s=46, color=EXTRA_PAID_COLOR, edgecolor="white", lw=0.7, zorder=8)
+        ax.annotate(
+            "Paid on-demand (%s): $%.2f for %.1fM tokens = $%.2f/1M" % (display_name(o["product"]), o["dollars"], o["tokens"] / 1e6, o["rate"]),
+            xy=(xm, o["rate"]), xytext=(-10, 14 + 12 * (i % 2)), textcoords="offset points",
+            ha="right", va="bottom", fontsize=7.5, color=EXTRA_PAID_COLOR, zorder=9)
+    ax.set_ylabel("$ per 1M tokens (included allowance)")
+    ax.set_title("Cost per 1M tokens, full history")
+    span_days = max(1.0, (last - x_lo) / 86400.0)
+    if span_days > 24:
+        ax.xaxis.set_major_locator(mdates.WeekdayLocator(byweekday=mdates.MO, tz=TZ))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%b %d", tz=TZ))
+    else:
+        ax.xaxis.set_major_locator(mdates.DayLocator(tz=TZ))
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%a\n%b %d", tz=TZ))
+    ax.set_xlabel("Date (ET); tick = midnight" if span_days <= 24 else "Week starting (ET)")
+    handles = [Line2D([], [], color=col_bot, lw=2.0, marker="o", ms=4, label="Grok Bot, 3-hour bins")]
+    if build:
+        handles.append(Line2D([], [], color=col_build, lw=1.5, marker="s", ms=4, label="Grok Build, 3-hour bins"))
+    if any(w["avg"].get("grok-bot") for w in weeks):
+        handles.append(Line2D([], [], color=avg_col, lw=2.0, ls=(0, (6, 3)), label="Grok Bot week average"))
+    if any(w["avg"].get("grok-build") for w in weeks):
+        handles.append(Line2D([], [], color=col_build, lw=1.4, ls=(0, (1.5, 2.5)), label="Grok Build week average"))
+    if model.get("on_demand"):
+        handles.append(Line2D([], [], color=EXTRA_PAID_COLOR, lw=0, marker="D", ms=6, markeredgecolor="white", label="Paid on-demand"))
+    if len(resets) > 1:
+        handles.append(Line2D([], [], color=FG_DIM, lw=1.0, ls="--", label="Weekly reset"))
+    if model.get("credits"):
+        handles.append(Patch(facecolor=EXTRA_CREDIT_COLOR, alpha=0.35, label="Free credits period"))
+    legend_above(ax, handles, max_cols=4)
+    for a, b in model.get("credits") or []:
+        ax.text(D((a + b) / 2), ymax * 0.02, "Free credits\n" + datetime.fromtimestamp(a, TZ).strftime("%b %d %I:%M %p").replace(" 0", " ")
+                + " -\n" + datetime.fromtimestamp(b, TZ).strftime("%b %d %I:%M %p ET").replace(" 0", " "),
+                ha="center", va="bottom", fontsize=7, color=EXTRA_CREDIT_COLOR, zorder=7)
+    fig.tight_layout()
+    return fig
+
+
 def weekly_product_rates(live, week_tokens: dict) -> dict:
     """Per-product $ and % of weekly budget per token.
 
@@ -5674,6 +5972,7 @@ small,.dim{{color:{FG_DIM}}}
 <h2>This week's budget</h2>
 {est}
 {img_tag(ctx['png_week']) if ctx.get('png_week') else ''}
+{('<h2>Cost per 1M tokens, full history</h2><p class=note>' + e(COST_HIST_NOTE) + '</p>' + img_tag(ctx['png_cost'])) if ctx.get('png_cost') else ''}
 {models_html}
 <table><tr><th>Product</th><th>Tokens this week</th><th>Token share</th><th>Weekly included $</th><th>Share of weekly budget</th></tr>{''.join(rows)}</table>
 <h2>Tokens per day</h2>
@@ -6205,6 +6504,8 @@ def write_outputs(ctx: dict) -> None:
         (OUT_DIR / "chart-price-per-token.png").write_bytes(blob)
     if ctx.get("png_cached"):
         (OUT_DIR / "chart-cached-share.png").write_bytes(ctx["png_cached"])
+    if ctx.get("png_cost"):
+        (OUT_DIR / "chart-cost-per-1m-history.png").write_bytes(ctx["png_cost"])
     cache = ctx.get("cache_stats") or {}
     if cache.get("products"):
         write_csv(OUT_DIR / "cached-input-week.csv", [
@@ -6545,6 +6846,19 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
     wstart, wend, wnote = weekly_window(live)
     buckets = week_buckets(wstart, wend)
     current_rate = None
+    cost_history = None
+
+    def _derived_from_store(c) -> None:
+        nonlocal current_rate, cost_history
+        try:
+            current_rate = compute_current_rate(c, datetime.now(timezone.utc))
+        except Exception as ex:
+            log(f"  current rate unavailable: {type(ex).__name__}")
+        try:
+            cost_history = compute_cost_history(c, use_cache=True)
+        except Exception as ex:
+            log(f"  cost history unavailable: {type(ex).__name__}")
+
     try:
         with open_store() as conn:
             if live_daily_ok:
@@ -6553,16 +6867,10 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
             # this window adds its own copy of the newest one at "now" (that copy would
             # pair stale cents with newer events); a live fetch includes its own fresh row.
             if skip_network:
-                try:
-                    current_rate = compute_current_rate(conn, datetime.now(timezone.utc))
-                except Exception as ex:
-                    log(f"  current rate unavailable: {type(ex).__name__}")
+                _derived_from_store(conn)
             save_weekly_snapshot(conn, live, wstart, wend)
             if not skip_network:
-                try:
-                    current_rate = compute_current_rate(conn, datetime.now(timezone.utc))
-                except Exception as ex:
-                    log(f"  current rate unavailable: {type(ex).__name__}")
+                _derived_from_store(conn)
             event_rows = events_in_window(conn, wstart, wend)
             conn.commit()
     except Exception as ex:
@@ -6715,6 +7023,7 @@ def _collect_data_impl(args, progress=None, skip_network: bool = False) -> dict:
         "week_total": week_total, "token_stats": token_stats, "model_breakdown": model_breakdown,
         "tokens_per_day": tokens_per_day, "dollars_per_day": dollars_per_day,
         "token_efficiency": token_efficiency, "cache_stats": cache_stats, "ondemand_dollars": ondemand_dollars,
+        "cost_history": cost_history or {},
         "extra_usage": compute_extra_usage(event_rows, ondemand_dollars),
         "wstart": wstart, "wend": wend, "wnote": wnote, "week": week_model,
         # For a snapshot load, "Last refreshed" / "as of" is the time the collector
@@ -6864,7 +7173,13 @@ def render_pngs(ctx: dict) -> None:
     ctx["png_daily"] = fig_to_png(fig_daily) if fig_daily else b""
     ctx["png_dollars"] = fig_to_png(fig_dollars) if fig_dollars else b""
     ctx["png_cached"] = fig_to_png(fig_cached) if fig_cached else b""
-    for fig in (fig_week, fig_daily, fig_dollars, fig_cached):
+    try:
+        fig_cost = chart_cost_history(ctx.get("cost_history") or {})
+    except Exception as ex:
+        log(f"  cost history chart failed: {type(ex).__name__}")
+        fig_cost = None
+    ctx["png_cost"] = fig_to_png(fig_cost) if fig_cost else b""
+    for fig in (fig_week, fig_daily, fig_dollars, fig_cached, fig_cost):
         if fig is not None:
             plt.close(fig)
     try:
@@ -7148,6 +7463,118 @@ def self_test_current_rate(store_path: Path | None = None) -> tuple[bool, str]:
             else:
                 bits.append(f"{prod} {rec['state']}: {rec.get('reason', '')}")
         detail += "; real store: " + "; ".join(bits)
+    return True, detail
+
+
+def self_test_cost_history(store_path: Path | None = None, out_dir: Path | None = None) -> tuple[bool, str]:
+    """No window: check the full-history $ per 1M chart data and drawing on made-up stores,
+    then on a copy of a real store (a PNG goes to out_dir when given)."""
+    base = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc).timestamp()
+    wk = datetime(2026, 12, 8, 1, 39, 39, tzinfo=timezone.utc).timestamp()
+    iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat()
+    problems: list[str] = []
+
+    def check(name, cond):
+        if not cond:
+            problems.append(name)
+
+    def make(snaps, events):
+        c = sqlite3.connect(":memory:")
+        c.row_factory = sqlite3.Row
+        c.executescript(
+            "CREATE TABLE weekly_snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, fetched_at TEXT, resets_at TEXT,"
+            " used_cents REAL, budget_cents REAL, pct REAL, week_start TEXT, week_end TEXT, by_product_json TEXT);"
+            "CREATE TABLE events (billing_item_id TEXT PRIMARY KEY, event_epoch REAL, product TEXT, usage_type TEXT,"
+            " tokens REAL, contracted REAL);"
+        )
+        for (t, ws, bot, used) in snaps:
+            c.execute("INSERT INTO weekly_snapshots(fetched_at, used_cents, budget_cents, week_start, week_end, by_product_json) VALUES (?,?,?,?,?,?)",
+                      (iso(t), used, 55395.0, iso(ws), iso(ws + 7 * 86400), json.dumps({"grok-bot": bot})))
+        for i, (t, prod, ut, tk, usd) in enumerate(events):
+            c.execute("INSERT INTO events VALUES (?,?,?,?,?,?)", (f"e{i}", t, prod, ut, tk, usd))
+        return c
+
+    def steady(hours, start=0, cents=30, tok=1_000_000, ws=wk, bot0=0):
+        n = int(hours * 12)
+        snaps = [(base + (start + i * 5 / 60) * 3600, ws, bot0 + cents * i, 1000 + cents * i) for i in range(n + 1)]
+        events = [(base + (start + (i * 5 - 2) / 60) * 3600, "grok-bot", "included", tok, 0) for i in range(1, n + 1)]
+        return snaps, events
+
+    # 1. steady $0.30 per 1M, bins, and noise from credits / on_demand tokens
+    s, e = steady(9)
+    e = e + [(base + 3600, "grok-bot", "credits", 50_000_000, 0), (base + 7200, "grok-bot", "on_demand", 9_000_000, 5.0)]
+    m = compute_cost_history(make(s, e))
+    bins = m["products"]["grok-bot"]["bins"]
+    check("bins exist", len(bins) >= 2)
+    check("bin rate 0.30", bins and all(abs(b["rate"] - 0.30) < 1e-9 for b in bins))
+    check("week avg 0.30", m["weeks"] and abs(m["weeks"][0]["avg"]["grok-bot"] - 0.30) < 1e-9)
+    check("on-demand point", len(m["on_demand"]) == 1 and abs(m["on_demand"][0]["rate"] - 5.0 / 9.0) < 1e-9)
+    check("credits span", len(m["credits"]) == 1)
+    # 2. bins under 2M tokens skipped
+    s, e = steady(3, tok=20_000, cents=1)
+    check("thin bins skipped", not compute_cost_history(make(s, e)).get("products", {}).get("grok-bot", {}).get("bins"))
+    # 3. a reset: two weeks, no negative or crossing segment, two week averages
+    s1, e1 = steady(5)
+    s2, e2 = steady(5, start=5.5, ws=base + 5.25 * 3600, cents=60, bot0=0)
+    m = compute_cost_history(make(s1 + s2, e1 + e2))
+    check("two weeks", len(m["weeks"]) == 2 and len(m["resets"]) == 2)
+    check("reset bins", all(b["rate"] > 0 for b in m["products"]["grok-bot"]["bins"]))
+    check("week 2 avg 0.60", abs(m["weeks"][1]["avg"]["grok-bot"] - 0.60) < 1e-9)
+    # 4. capped snapshots are left out
+    s, e = steady(6)
+    s = [(t, w, b, (55395.0 if i > 40 else u)) for i, (t, w, b, u) in enumerate(s)]
+    m = compute_cost_history(make(s, e))
+    check("capped spans", len(m["capped_spans"]) > 0)
+    # 5. a gap over about 6 hours breaks the line (two drawn lines), and $ signs are literal
+    sa, ea = steady(4)
+    sb, eb = steady(4, start=11, bot0=5000)
+    m = compute_cost_history(make(sa + sb, ea + eb))
+    fig = chart_cost_history(m)
+    check("chart drawn", fig is not None)
+    if fig is not None:
+        bot_lines = [ln for ln in fig.axes[0].lines if ln.get_marker() == "o"]
+        check("gap breaks the line", len(bot_lines) == 2)
+        png = fig_to_png(fig)
+        check("png bytes", png[:8] == b"\x89PNG\r\n\x1a\n")
+        from matplotlib.text import Text
+        dollars = [t for t in fig.findobj(Text) if "$" in (t.get_text() or "")]
+        check("dollar texts present", len(dollars) > 0)
+        check("mathtext off", all((hasattr(t, "get_parse_math") and not t.get_parse_math()) or "\\$" in t.get_text() for t in dollars))
+        plt.close(fig)
+    # 6. too little data
+    check("empty store", compute_cost_history(make([], [])) == {})
+    check("no chart for empty", chart_cost_history({}) is None)
+    if problems:
+        return False, "failed: " + ", ".join(problems)
+    detail = "synthetic checks passed"
+    if store_path is not None:
+        store_path = Path(store_path)
+        if not store_path.is_file():
+            return False, f"store not found: {store_path}"
+        src = sqlite3.connect(f"file:{store_path}?mode=ro", uri=True)
+        src.row_factory = sqlite3.Row
+        t0 = time.perf_counter()
+        m = compute_cost_history(src)
+        secs = time.perf_counter() - t0
+        src.close()
+        if not m:
+            return False, "real store gave no cost history"
+        nb = {p: len(m["products"][p]["bins"]) for p in COST_HIST_PRODUCTS}
+        fig = chart_cost_history(m)
+        if fig is None:
+            return False, "real store gave no chart"
+        png = fig_to_png(fig)
+        plt.close(fig)
+        last = m["products"]["grok-bot"]["bins"][-1] if m["products"]["grok-bot"]["bins"] else None
+        wk_txt = ", ".join("%s %s" % (datetime.fromtimestamp(w["start"], TZ).strftime("%b %d"),
+                                      fmt_dollars(w["avg"]["grok-bot"]) if w["avg"].get("grok-bot") else "n/a") for w in m["weeks"])
+        detail += (f"; real store: Bot {nb['grok-bot']} bins, Build {nb['grok-build']} bins, {len(m['weeks'])} weeks ({wk_txt}), "
+                   f"{len(m['on_demand'])} paid on-demand, {len(m['credits'])} credits period, "
+                   f"last Bot bin {fmt_dollars(last['rate']) if last else 'n/a'} per 1M, computed in {secs:.2f}s, png {len(png)} bytes")
+        if out_dir is not None:
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            (Path(out_dir) / "cost-history.png").write_bytes(png)
+            detail += f"; wrote cost-history.png in {out_dir}"
     return True, detail
 
 
@@ -8169,6 +8596,13 @@ class UsageApp:
         self.week_host = ttk.Frame(self.body)
         self.week_host.pack(fill="x", pady=4, **pad)
 
+        self.cost_title = ttk.Label(self.body, text="Cost per 1M tokens, full history", style="Title.TLabel")
+        self.cost_title.pack(anchor="w", pady=(12, 2), **pad)
+        self.cost_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100, text=COST_HIST_NOTE)
+        self.cost_note.pack(fill="x", **pad)
+        self.cost_host = ttk.Frame(self.body)
+        self.cost_host.pack(fill="x", pady=4, **pad)
+
         self.models_title = ttk.Label(self.body, text="This week's models", style="Title.TLabel")
         self.models_title.pack(anchor="w", pady=(12, 2), **pad)
         self.models_note = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100)
@@ -8255,6 +8689,7 @@ class UsageApp:
             self.cache_title, self.cache_tiles, self.cache_note,
             self.hist_row, self.week_title, self.history_note, self.week_note,
             self.target_row, self.week_host,
+            self.cost_title, self.cost_note, self.cost_host,
             self.models_title, self.models_note, self.model_tree, self.tree,
             self.daily_host, self.sources_label,
         ]
@@ -8873,6 +9308,14 @@ class UsageApp:
         dpd = ctx.get("dollars_per_day") or {}
         if dpd.get("has_included") or dpd.get("ondemand_total"):
             self._draw_fig(chart_dollars_per_day(dpd), self.daily_host)
+        cost_fig = None
+        try:
+            cost_fig = chart_cost_history(ctx.get("cost_history") or {})
+            if cost_fig is not None:
+                self._draw_fig(cost_fig, self.cost_host)
+        except Exception as ex:
+            log(f"  cost history chart failed: {type(ex).__name__}")
+            cost_fig = None
 
         for item in self.tree.get_children():
             self.tree.delete(item)
@@ -8909,6 +9352,9 @@ class UsageApp:
             self.week_note: bool((self.week_note.cget("text") or "").strip()),
             self.target_row: bool(self._daily_target) and not viewing_past,
             self.week_host: bool(model.get("buckets")),
+            self.cost_title: cost_fig is not None,
+            self.cost_note: cost_fig is not None,
+            self.cost_host: cost_fig is not None,
             self.models_title: has_models,
             self.models_note: bool(has_models and mb.get("note")),
             self.model_tree: has_models,
@@ -9860,6 +10306,8 @@ def parse_args() -> argparse.Namespace:
                     help="Hidden window size save/restore self-test, then exit. Use with --settings-file.")
     ap.add_argument("--test-week-history", metavar="OUT_DIR",
                     help="No-window check of past-week views against a usage store; write chart PNGs to OUT_DIR and exit.")
+    ap.add_argument("--test-cost-history", metavar="OUT_DIR",
+                    help="No-window check of the full-history $ per 1M chart on made-up data (and on --store when given); writes the PNG to OUT_DIR, then exit.")
     ap.add_argument("--test-current-rate", action="store_true",
                     help="No-window check of the 15-minute current rate on made-up data (and on --store when given), then exit.")
     ap.add_argument("--store", help="SQLite usage store for --test-week-history (a copy is used; the file is not modified).")
@@ -9902,6 +10350,13 @@ def main() -> int:
         except Exception as ex:
             log(f"Window size self-test failed: {type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}")
             return 1
+    if getattr(args, "test_cost_history", None):
+        try:
+            ok, detail = self_test_cost_history(Path(args.store) if args.store else None, Path(args.test_cost_history))
+        except Exception as ex:
+            ok, detail = False, f"{type(ex).__name__}: {sanitize_log_text(str(ex)[:150])}"
+        log("Cost history self-test: " + detail)
+        return 0 if ok else 1
     if getattr(args, "test_current_rate", False):
         try:
             ok, detail = self_test_current_rate(Path(args.store) if args.store else None)
