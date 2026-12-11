@@ -1,42 +1,82 @@
 # Grok Usage
 
-A desktop dashboard and a portable background collector for your xAI / grok.com usage: weekly budget, tokens and dollars by product (Build, Bot, Chat, API, Cursor), cached-input share, and daily charts. It only reads data; it never spends Grok usage and never changes anything on xAI or grok.com.
+**See exactly where your Grok weekly limit is going — before you hit it.**
+
+A desktop dashboard for your xAI / grok.com usage. Weekly budget, daily
+pacing, tokens and dollars split by product (Build, Bot, Chat, API, Cursor),
+cached-input share, and cost per million tokens. It only reads data: it never
+spends Grok usage and never changes anything on xAI or grok.com.
 
 ![Grok Usage dashboard](docs/screenshot.png)
 
+## Download (Windows)
+
+1. Go to the [latest release](https://github.com/Zaaphod/grok-usage/releases/latest)
+   and download **GrokUsage.exe**. No Python, no installer.
+2. Double-click it. Windows SmartScreen may warn because the app is not
+   code-signed: click **More info → Run anyway**.
+3. On first run it walks you through pasting your grok.com cookie, then
+   shows your dashboard. It also adds a Start menu shortcut.
+
+That's it. Everything below is for running from source, macOS/Linux, or the
+optional background collector.
+
+## Why
+
+The weekly limit is a black box. You find out you burned it when it's gone.
+Grok Usage shows you the burn as it happens, including the one number that
+matters day to day:
+
+> **End today at ≤ 73.0% — now: 65.1%**
+
+That's what's left of your week, spread evenly over the days remaining. Stay
+under it and you never hit the wall on Sunday.
+
 ## Features
 
-- Live weekly limit and daily usage from grok.com (a stored session cookie).
-- Optional xAI Management API for Build / Chat / API daily totals.
-- Incremental billing-event history in a local SQLite store (no secrets).
-- Optional remote collector that fetches on a schedule and publishes a snapshot the viewer can open instantly.
-- Window position, size, and table column widths remembered per user.
-- Collector Start / Stop / Run now / Update cookie over SSH when you configure a host (the cookie is never logged).
-- Collector status badge in the window (Running, scheduled, last success).
-- Daily end-of-day goal on the adjusted pace: what is left of the week at the start of today, spread evenly over the days left (including today). The goal is (week % used before today) + (100 − that) ÷ days left. The "End today at ≤ X%" line, the marker on the weekly included usage bar, today's white tick on the week chart, and today's green or red bar color all use that one number.
-- If today ended now: a light green line on the week chart, from the day after today through the end of the week, at (100 − usage so far, including today's partial) ÷ the number of days after today. The legend shows that value. It updates with live data and is hidden on a past week or when no future days remain. Future navy "tank" bars stay at the Adjusted target while today is under, and drop to this line when today is over (that leftover cannot be unspent). Today's tank stays at Adjusted. The Ideal and Adjusted lines are unchanged.
-- Extra usage after the weekly allowance is used up: only events that draw from the included allowance (usage type not free, credits, or on_demand) are used to split the weekly percent across days, to compute $ and tokens per 1M, and to estimate past weeks, so credit-pool and paid on-demand events can no longer pile the whole week into one day. The note under the budget chart reports paid on-demand dollars and tokens (with the on-demand $ per 1M next to the included Bot rate) and the credit-pool tokens. A fresh week with nothing used says so instead of claiming billing events were unavailable.
-- Cost per 1M tokens, selected week: a chart between the week budget chart and the full-history chart that follows the week picked in the week selector (Previous / Next / This week / the drop-down) and redraws when it changes. Same method as the full-history chart (change in the product's cents divided by the included tokens in between, credits and paid extra never counted) in 1-hour token-weighted bins (hours under 1M tokens skipped), Bot and Build, the week-average line, paid on-demand points, free-credits shading, grey collector-gap shading, line breaks at gaps, and an x axis spanning the whole reset-to-reset week in ET. Weeks before the first stored 5-minute snapshot show a "No cost data for this week" note. Check it with --test-cost-week OUT_DIR and --test-week-switch (hidden window; needs --store and --settings-file). Snapshots stored with no by-product split (a collector hiccup) are now ignored by the current rate and the cost charts.
-- Cost per 1M tokens, full history: a chart above "This week's models" showing the included-allowance $ per 1M for Grok Bot (3-hour, token-weighted bins; bins under about 2M tokens are skipped) and Grok Build, week-average step lines, dashed lines at each weekly reset, paid on-demand points, shading for the free-credits period, and a line break wherever the collector has a gap over about 6 hours. It is computed live from the stored 5-minute snapshots and billing events on every refresh, so it covers the whole history and grows by itself; same method as the current rate (change in the product's cents divided by the included tokens in between, credits and paid extra never counted). Check it with --test-cost-history OUT_DIR (optionally --store a usage.sqlite copy), which also writes cost-history.png.
-- Current rate: under the week-average $ per 1M tokens boxes, a "Current rate, last 15 min" box shows the same $ per 1M, $1 = tokens, and 1% = tokens for Grok Bot (and Grok Build once it has usage), computed over the newest stored weekly snapshots about 15 minutes apart: the change in the product's cents divided by the included-allowance tokens in billing events between those snapshot times, with the time window shown in ET. It shows "not enough recent usage" under about 1M tokens (or when the cost did not change), "allowance used up" at 100% or when credit-pool or paid extra events are in the window, and "week just reset" right after a reset. The week-average boxes are unchanged. Check it with --test-current-rate (optionally --store a usage.sqlite copy).
-- Extra usage on the daily budget chart: paid on-demand (purple) and credit-pool (light purple, hatched) usage is stacked on top of each day's included bar, scaled as dollars divided by the week's included $ budget, and labeled with its dollars (for example +$10.00 paid). The percent under each day stays the included week percent. The extra segments do not change the Ideal, Adjusted or If today ended now lines or the over-target colors. Paid dollars come from the paid events; credit-pool dollars are grok.com's daily cost minus the paid events of that UTC day, spread over the credit events by tokens.
-- Auto-refresh when new data arrives: about every 45 seconds the window checks the collector snapshot file's time and size (a file check only, with no network and no Grok usage). When it changes and stays the same for 5 seconds, the window redraws in place. It shows no popup, takes no focus, and keeps the window size and scroll position. Refresh reloads the collector snapshot right away when it is under 20 minutes old, and otherwise fetches from grok.com. "Last refreshed" shows when the collector fetched the data, so old data never looks current.
-- Browse past weeks: Previous week / Next week / This week buttons and a dropdown of stored reset-aligned weeks. The week chart, Tokens per day, Dollars per day, totals, and models update for the selected week (those daily charts show the same 7 reset-aligned days as the week chart, including This week), and the window is clearly labeled when you are looking at a past week. Auto-refresh still updates the current week in the background. If official weekly percent and dollars were not stored for an older week, the window shows tokens from stored billing events and says so. The Weekly included usage card still appears and is labeled not recorded; when tokens can be estimated from official-week Build and Bot rates it also shows a hatched Estimated from tokens bar (never stored as official data). Empty dollar and rate sections are hidden so there is no large blank gap.
-- Optional notify hook after the first load or a crash (a command you set in config; nothing is called if it is unset).
-- Export-CSV fallback if the live session is missing.
+- Live weekly limit: percent, dollars, and tokens used and remaining
+- Daily pacing goal, adjusted every day for what you've actually spent
+- Usage split by product: Grok Build, Grok Bot, Chat, API, Cursor
+- Cost per 1M tokens, week average and current 15-minute rate
+- Cached-input share, so you can see why your effective rate is what it is
+- Paid on-demand and credit-pool usage tracked separately from the allowance
+- Browse past weeks, reset-aligned, with daily charts
+- Optional background collector (NAS, Raspberry Pi, or your PC) that keeps
+  history in a local SQLite store and publishes snapshots the viewer opens
+  instantly
 
-## Paste this to your Grok Bot to download and set up
+Full feature details: [docs/features.md](docs/features.md)
 
-Not a programmer? Copy the box below and paste it to your Grok Bot. The bot will set everything up on your computer. The only thing you will do is paste a sign-in value into the Grok Usage window, when the bot walks you through it.
+## Your cookie stays on your machine
+
+Grok Usage reads your usage from grok.com using your own session cookie.
+That cookie is stored encrypted on Windows (DPAPI, tied to your user
+account) or in a mode-600 file elsewhere. It is never logged, never sent
+anywhere except grok.com, and you should never paste it into a chat with
+any assistant — the app asks for it directly.
+
+## Not a programmer? Let your Grok Bot set it up
+
+Copy the box below and paste it to your Grok Bot. It does the whole setup.
+The only thing you do is paste your cookie into the Grok Usage window when
+the bot walks you through it.
 
 ```
 Please set up Grok Usage for me from https://github.com/Zaaphod/grok-usage
 
-Follow BOT_SETUP.md in that repository. Do all of the setup yourself. Don't ask me to open a terminal, run commands, edit files, or install things by hand.
+Follow BOT_SETUP.md in that repository. Do all of the setup yourself. Don't
+ask me to open a terminal, run commands, edit files, or install things by
+hand.
 
-The only thing I should do is paste my grok.com cookie into the Grok Usage app, and only after you walk me through finding it with the simple step-by-step wording in BOT_SETUP. Never ask me to paste the cookie or any key into this chat. Don't print, log, or save secrets in a place I might share.
+The only thing I should do is paste my grok.com cookie into the Grok Usage
+app, and only after you walk me through finding it with the simple
+step-by-step wording in BOT_SETUP. Never ask me to paste the cookie or any
+key into this chat. Don't print, log, or save secrets in a place I might
+share.
 
-When you're done, tell me in plain language that it's ready and how I can open it again later. If I ever want it removed, follow the undo steps in BOT_SETUP and do that yourself too.
+When you're done, tell me in plain language that it's ready and how I can
+open it again later. If I ever want it removed, follow the undo steps in
+BOT_SETUP and do that yourself too.
 ```
 
 ## Requirements
