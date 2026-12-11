@@ -1,10 +1,13 @@
 # Grok Usage
 
-**See exactly where your Grok weekly limit is going — before you hit it.**
+**Budget your Grok weekly limit: pace each day, re-budget what's left, and never end up with zero-usage days.**
 
-A desktop dashboard for your xAI / grok.com usage. Weekly budget, daily
-pacing, tokens and dollars split by product (Build, Bot, Chat, API, Cursor),
-cached-input share, and cost per million tokens. It only reads data: it never
+A desktop budget manager for your xAI / grok.com weekly limit. Set a daily
+budget, watch your pace through the day, and what's left is re-budgeted over
+the remaining days automatically — so you land at 99.9% right at reset
+instead of running dry early or wasting allowance. Tokens and dollars split
+by product (Build, Bot, Chat, API, Cursor), cached-input share, and cost per
+million tokens. It only reads data: it never
 spends Grok usage and never changes anything on xAI or grok.com.
 
 ![Grok Usage dashboard](docs/screenshot.png)
