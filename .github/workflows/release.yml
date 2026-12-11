@@ -1,0 +1,54 @@
+name: Build Windows exe
+
+# Push a tag like v1.0.0 to build GrokUsage.exe and attach it to a release.
+# Or run manually from the Actions tab to get a test build artifact.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pillow
+
+      - name: Build GrokUsage.exe
+        run: >
+          pyinstaller --onefile --windowed --name GrokUsage
+          --icon grok-usage.ico
+          --add-data "grok-usage.ico;."
+          --add-data "grok-usage-icon.png;."
+          grok_usage.py
+
+      - name: Check the exe exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/GrokUsage.exe)) { throw "build failed: no exe" }
+          Get-Item dist/GrokUsage.exe | Select-Object Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GrokUsage-windows
+          path: dist/GrokUsage.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/GrokUsage.exe
+          generate_release_notes: true
