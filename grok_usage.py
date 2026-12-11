@@ -161,7 +161,13 @@ URL_DAILY = "https://grok.com/dashboard/api/dashboard/v2/query-daily-usage"
 ENV_NAME = "XAI_MANAGEMENT_KEY"
 TZ_NAME = "America/New_York"
 TZ = ZoneInfo(TZ_NAME)
-SCRIPT_DIR = Path(os.path.abspath(__file__)).parent
+# When packaged with PyInstaller, __file__ points into a temp extraction
+# folder; the real home of the app is the folder holding the .exe.
+SCRIPT_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(os.path.abspath(__file__)).parent
+)
 OUT_DIR = SCRIPT_DIR / "output"
 STATE_DIR = _platform_state_dir()
 CONFIG = STATE_DIR / "config.json"  # runtime state (last reset, etc.); no secrets
@@ -10469,10 +10475,16 @@ class UsageApp:
         tk.Label(
             dlg, bg=BG, fg=FG, justify="left", wraplength=560,
             text=(
-                "Paste your grok.com Cookie header (browser dev tools, Network tab, "
-                "any request to grok.com → Request Headers → cookie).\n"
-                "What you paste is shown. It is saved encrypted for this Windows user only. "
-                "It is never printed or written to a log."
+                "One-time setup: Grok Usage reads your usage from grok.com using "
+                "your own browser sign-in cookie.\n\n"
+                "1. Open grok.com in your browser and make sure you are signed in.\n"
+                "2. Press F12 to open developer tools, then click the Network tab.\n"
+                "3. Reload the page (F5) and click any request to grok.com.\n"
+                "4. Under Request Headers, find the line starting with \"cookie:\" "
+                "and copy the whole value after it.\n"
+                "5. Paste it below and click Save and refresh.\n\n"
+                "It is saved encrypted for this user only, sent only to grok.com, "
+                "and never printed or written to a log. Never paste it into a chat."
             ),
         ).pack(padx=16, pady=(16, 8), anchor="w")
         text = tk.Text(dlg, width=72, height=6, bg=BG_PANEL, fg=FG, insertbackground=FG, wrap="word")
@@ -10539,7 +10551,10 @@ def _icon_dirs() -> list[Path]:
     dirs: list[Path] = []
     if PROGRAM_FILES_ICON_DIR and str(PROGRAM_FILES_ICON_DIR):
         dirs.append(Path(PROGRAM_FILES_ICON_DIR))
-    dirs.append(Path(__file__).resolve().parent)
+    bundle = getattr(sys, "_MEIPASS", None)
+    if bundle:
+        dirs.append(Path(bundle))
+    dirs.append(SCRIPT_DIR)
     return dirs
 
 
@@ -10660,7 +10675,7 @@ def set_shortcut_app_user_model_id(path: Path, app_id: str = APP_USER_MODEL_ID) 
 def ensure_start_menu_shortcut() -> str | None:
     if os.name != "nt":
         return None
-    script = Path(os.path.abspath(__file__))
+    script = Path(sys.executable).resolve() if getattr(sys, "frozen", False) else Path(os.path.abspath(__file__))
     folder = script.parent
     vbs = folder / "Run-GrokUsage.vbs"
     pythonw = Path(sys.executable)
@@ -10686,7 +10701,10 @@ def ensure_start_menu_shortcut() -> str | None:
     def write_lnk(dest: Path) -> bool:
         dest.parent.mkdir(parents=True, exist_ok=True)
         ico = str(icon).replace("'", "''") if icon else ""
-        if vbs.exists():
+        if getattr(sys, "frozen", False):
+            target = str(script)
+            args = ""
+        elif vbs.exists():
             target = r"C:\Windows\System32\wscript.exe"
             args = f'\"{vbs}\"'
         else:
@@ -10902,7 +10920,8 @@ def main() -> int:
     # worker thread; charts are drawn on the UI thread when the data arrives.
     try:
         app = UsageApp(args, ctx=None)
-        if args.setup_live and not COOKIE_FILE.exists() and not NO_PROMPT:
+        first_run = not COOKIE_FILE.exists() and not (NAS_SNAPSHOT and str(NAS_SNAPSHOT))
+        if (args.setup_live or first_run) and not COOKIE_FILE.exists() and not NO_PROMPT:
             app.prompt_cookie(force=True)
         return app.run(screenshot=args.screenshot)
     except Exception as ex:
