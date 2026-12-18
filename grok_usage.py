@@ -381,6 +381,10 @@ COLL_WARN = "#ff8c42"    # running, but last run failed or no success lately
 COLL_RED = "#f85149"     # stopped (scheduled off)
 COLL_GREY = "#8b949e"    # unknown (store not reachable / no cron state)
 COLL_START_BG = "#2b7a3d"  # Start highlighted when the collector is stopped
+# 2026-12-18: big red "COOKIE EXPIRED" alert (same font as the big "% used" headline) and red Update cookie button.
+COOKIE_ALERT_RED = "#ff2a2a"
+COOKIE_ALERT_BTN_BG = "#e10600"
+COOKIE_ALERT_TEXT = "COOKIE EXPIRED \u2014 click Update cookie"
 COLL_STALE_S = 15 * 60   # no success in this long while scheduled = stale
 COLL_START_GRACE_S = 7 * 60  # after Start, wait this long before calling it stale
 # Daily target (adjusted pace: what is left of the week spread over the days left).
@@ -8639,6 +8643,12 @@ def setup_collector_styles(root, style):
               foreground=[("disabled", "#5f6570")])
     # Same ink as the button text (FG), so the line does not read smaller than the buttons.
     style.configure("Coll.TLabel", background=BG, foreground=FG, font=COLL_FONT_NAME)
+    # Red "Update cookie" button while the cookie is expired (2026-12-18).
+    style.configure("CollCookieExpired.TButton", font=COLL_FONT_NAME, background=COOKIE_ALERT_BTN_BG,
+                    foreground="#ffffff", bordercolor=COOKIE_ALERT_RED)
+    style.map("CollCookieExpired.TButton",
+              background=[("active", "#ff2a2a"), ("pressed", "#b80500"), ("disabled", "#7a1a1a")],
+              foreground=[("disabled", "#ffd6d6"), ("active", "#ffffff")])
     return font
 
 
@@ -8720,6 +8730,25 @@ def format_status_line(status: dict, cron_enabled: bool | None = None) -> str:
     else:
         parts.append("last error: none")
     return "  ·  ".join(parts)
+
+
+def collector_cookie_expired(status: dict | None, banner_kind: str | None = None,
+                            pushed_epoch: float | None = None) -> bool:
+    """True while the grok.com cookie is expired: the collector's last run failed with
+    last_error_kind "expired" (and no success since), or this window's own refresh
+    reported banner_kind "expired". A successful Update cookie push at pushed_epoch
+    clears it until a collector attempt made after the push fails again."""
+    status = status or {}
+    if status.get("last_error_kind") == "expired" and status.get("ok") is not True:
+        try:
+            attempt = float(status.get("last_attempt_epoch") or 0)
+        except (TypeError, ValueError):
+            attempt = 0.0
+        if not pushed_epoch or attempt > pushed_epoch:
+            return True
+    if banner_kind == "expired" and not pushed_epoch:
+        return True
+    return False
 
 
 # ----------------------------------------------------------------- GUI
@@ -8875,6 +8904,7 @@ class UsageApp:
         self._cron_enabled = None
         self._collector_busy = None  # None | "start" | "stop" | "run" | "cookie"
         self._collector_started_epoch = None
+        self._cookie_pushed_epoch = None
         self._daily_target = None
         self._base_ctx = ctx
         self._view_wend_key = None
@@ -8904,6 +8934,8 @@ class UsageApp:
         style.configure("CardDim.TLabel", background=BG_PANEL, foreground=FG_DIM)
         style.configure("Title.TLabel", background=BG, foreground=FG, font=("Segoe UI", 20, "bold"))
         style.configure("Big.TLabel", background=BG, foreground=FG, font=("Segoe UI", 28, "bold"))
+        style.configure("CookieAlert.TLabel", background=BG, foreground=COOKIE_ALERT_RED,
+                        font=("Segoe UI", 28, "bold"))
         style.configure("TButton", background=BG_PANEL, foreground=FG, padding=(14, 5))
         style.map("TButton", background=[("active", "#343a46"), ("disabled", "#2a2d35")])
         # Collector buttons and collector text share one named Tk font, read from the
@@ -8975,6 +9007,9 @@ class UsageApp:
 
         self.as_of = ttk.Label(self.body, style="Dim.TLabel")
         self.as_of.pack(fill="x", **pad)
+        # Big red cookie-expired alert, packed just above the big "% used" headline only while expired.
+        self.cookie_alert = ttk.Label(self.body, text=COOKIE_ALERT_TEXT, style="CookieAlert.TLabel")
+        self._cookie_alert_on = False
         self.pct_label = ttk.Label(self.body, style="Big.TLabel")
         self.pct_label.pack(fill="x", pady=(8, 0), **pad)
         self.sub_label = ttk.Label(self.body, style="Dim.TLabel", wraplength=1100)
@@ -9848,6 +9883,7 @@ class UsageApp:
                 self._restoring_settings = False
                 self._pending_geometry = None
         self._restore_scroll()
+        self._update_cookie_alert()
 
     def _set_progress(self, label: str, done: int | None, total: int) -> None:
         try:
@@ -10333,6 +10369,28 @@ class UsageApp:
         except Exception:
             pass
         self._apply_collector_buttons(badge["key"])
+        self._update_cookie_alert(status)
+
+    def _update_cookie_alert(self, status: dict | None = None) -> None:
+        """Show the big red COOKIE EXPIRED line and turn Update cookie red while the cookie is expired;
+        restore the normal look once it is valid again."""
+        try:
+            if status is None:
+                status = load_collector_status()
+            expired = collector_cookie_expired(status, (self.ctx or {}).get("banner_kind"),
+                                               self._cookie_pushed_epoch)
+            if expired:
+                if self.cookie_alert.winfo_manager() != "pack":
+                    self.cookie_alert.pack(fill="x", padx=20, pady=(8, 0), before=self.pct_label)
+                self.collector_update_btn.configure(style="CollCookieExpired.TButton")
+            else:
+                if self.cookie_alert.winfo_manager() == "pack":
+                    self.cookie_alert.pack_forget()
+                if str(self.collector_update_btn.cget("style")) != "Coll.TButton":
+                    self.collector_update_btn.configure(style="Coll.TButton")
+            self._cookie_alert_on = expired
+        except Exception as ex:
+            log(f"  cookie alert update failed: {type(ex).__name__}")
 
     def _ensure_collector_clock(self) -> None:
         if self._collector_after_id is not None:
@@ -10454,6 +10512,8 @@ class UsageApp:
             status.configure(text=msg)
             if ok:
                 self.status.configure(text=msg)
+                self._cookie_pushed_epoch = time.time()
+                self._update_cookie_alert()
                 self.root.after(800, close)
 
         ttk.Button(btns, text="Push to NAS", command=push).pack(side="right")
