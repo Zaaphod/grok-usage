@@ -10460,6 +10460,244 @@ class UsageApp:
         threading.Thread(target=work, daemon=True, name="grok-usage-collector-ctl").start()
 
     def on_update_nas_cookie(self) -> None:
+        """Automatic cookie update (2026-12-18): opens a dedicated Grok sign-in Chrome
+        window (own profile, never your normal Chrome), reads its grok.com cookies
+        over the local DevTools connection, verifies them against grok.com, pushes the
+        verified cookie to the NAS collector and saves it locally. "Manual paste..."
+        opens the old paste box. Cookie values are never shown or logged."""
+        try:
+            import helper_auto_cookie as hac
+        except Exception as ex:
+            log(f"  auto cookie helper unavailable ({type(ex).__name__}); using manual paste")
+            self.on_update_nas_cookie_manual()
+            return
+        existing = getattr(self, "_auto_cookie_win", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    return
+            except Exception:
+                pass
+        tk = self.tk
+        win = tk.Toplevel(self.root)
+        self._auto_cookie_win = win
+        win.title("Updating Grok cookie...")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        try:
+            win.geometry(f"+{self.root.winfo_rootx() + 80}+{self.root.winfo_rooty() + 80}")
+        except Exception:
+            pass
+        ttk.Label(win, text="Updating Grok cookie...", style="TLabel",
+                  font=("Segoe UI", 12, "bold")
+                  ).pack(anchor="w", padx=16, pady=(16, 6))
+        status = ttk.Label(win, text="Opening Grok sign-in window...", style="TLabel",
+                           justify="left", wraplength=460)
+        status.pack(anchor="w", padx=16, pady=(0, 6))
+        ttk.Label(win, style="Dim.TLabel", justify="left", wraplength=460,
+                  text=("A separate Grok sign-in window opens in Chrome (its own profile; your normal\n"
+                        "Chrome is not touched). Sign in to grok.com there if asked. This finishes by\n"
+                        "itself once grok.com accepts the sign-in.")
+                  ).pack(anchor="w", padx=16, pady=(0, 4))
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=16, pady=(8, 16))
+
+        cancel = threading.Event()
+        state = {"chrome": None, "finished": False, "manual": False}
+
+        def set_status(text: str) -> None:
+            def apply():
+                try:
+                    if win.winfo_exists():
+                        status.configure(text=text)
+                except Exception:
+                    pass
+            try:
+                self.root.after(0, apply)
+            except Exception:
+                pass
+
+        def close_dialog() -> None:
+            state["finished"] = True
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            if getattr(self, "_auto_cookie_win", None) is win:
+                self._auto_cookie_win = None
+
+        def cleanup_chrome() -> None:
+            chrome = state.get("chrome")
+            if chrome is not None:
+                try:
+                    chrome.close()
+                except Exception as ex:
+                    log(f"  auto cookie: closing dedicated Chrome failed ({type(ex).__name__})")
+                state["chrome"] = None
+
+        def do_cancel() -> None:
+            cancel.set()
+            set_status("Cancelling...")
+            def work():
+                cleanup_chrome()
+                self.root.after(0, close_dialog)
+            threading.Thread(target=work, daemon=True, name="grok-usage-auto-cookie-cancel").start()
+
+        def manual_done() -> None:
+            # Manual paste succeeded: stop the automatic flow and close the dedicated window.
+            cancel.set()
+            def work():
+                cleanup_chrome()
+                self.root.after(0, close_dialog)
+            threading.Thread(target=work, daemon=True, name="grok-usage-auto-cookie-manual").start()
+
+        def open_manual() -> None:
+            self.on_update_nas_cookie_manual(on_success=manual_done)
+
+        def finish_success() -> None:
+            self._cookie_pushed_epoch = time.time()
+            self._update_cookie_alert()
+            close_dialog()
+            self.status.configure(text="Grok cookie updated automatically; running collector...")
+            def work():
+                try:
+                    ok, msg = collector_run_now()
+                except Exception as ex:
+                    ok, msg = False, f"collector run failed ({type(ex).__name__})"
+                def done():
+                    self._refresh_collector_panel()
+                    if ok:
+                        self.status.configure(text="Grok cookie updated; collector run finished.")
+                        try:
+                            if not self._fetching:
+                                self._start_fetch(write_files=False, notify=False, from_store=True)
+                        except Exception:
+                            pass
+                    else:
+                        self.status.configure(text="Grok cookie updated; collector run: " + msg)
+                self.root.after(0, done)
+            threading.Thread(target=work, daemon=True, name="grok-usage-auto-cookie-run").start()
+
+        def worker() -> None:
+            chrome = hac.DedicatedChrome()
+            state["chrome"] = chrome
+            try:
+                set_status("Opening Grok sign-in window...")
+                chrome.launch()
+                ws_url = chrome.wait_ready(cancel=cancel)
+            except Exception as ex:
+                if cancel.is_set():
+                    return
+                msg = str(ex) if isinstance(ex, hac.AutoCookieError) else type(ex).__name__
+                log(f"  auto cookie: could not open the sign-in window ({msg})")
+                cleanup_chrome()
+                set_status(f"Could not open the Grok sign-in window: {msg}\nUse Manual paste... instead.")
+                return
+            last_text = None
+            misses = 0
+            dashboard_opened = False
+            dashboard_tries = 0
+            auth_fail_since = None
+            while not cancel.is_set():
+                if not chrome.is_running():
+                    misses += 1
+                    if misses >= 2:
+                        log("  auto cookie: dedicated Grok sign-in window was closed")
+                        cleanup_chrome()
+                        self.root.after(0, close_dialog)
+                        return
+                    time.sleep(1.0)
+                    continue
+                misses = 0
+                text = "Waiting for you to sign in to grok.com..."
+                try:
+                    cookies = hac.read_grok_cookies(ws_url)
+                except Exception as ex:
+                    cookies = None
+                    text = f"Could not read cookies from the sign-in window ({type(ex).__name__}); retrying..."
+                if cookies is not None and hac.has_auth_cookies(cookies):
+                    if not hac.has_billing_cookie(cookies):
+                        # Signed in on grok.com, but the usage endpoints also need the dashboard
+                        # session cookie (WorkosCursorSessionToken), set by /dashboard/usage.
+                        if dashboard_tries < 3:
+                            dashboard_tries += 1
+                            try:
+                                hac.open_dashboard_tab(ws_url)
+                                dashboard_opened = True
+                                log("  auto cookie: opened the grok.com usage dashboard in the dedicated window")
+                            except Exception as ex:
+                                log(f"  auto cookie: could not open the usage dashboard ({type(ex).__name__})")
+                            text = "Signed in to grok.com. Opening the usage dashboard to finish the billing session..."
+                        else:
+                            text = ("Signed in to grok.com, but the usage dashboard session cookie has not appeared. "
+                                    "Open https://grok.com/dashboard/usage in the sign-in window, or use Manual paste...")
+                        if cancel.is_set():
+                            return
+                        if text != last_text:
+                            set_status(text)
+                            last_text = text
+                        for _ in range(15):
+                            if cancel.is_set():
+                                return
+                            time.sleep(0.2)
+                        continue
+                    header = hac.build_cookie_header(cookies)
+                    set_status("Verifying cookie...")
+                    try:
+                        ok, why = hac.verify_cookie(header, live_headers, URL_STATUS)
+                    except Exception as ex:
+                        ok, why = False, f"check failed ({type(ex).__name__})"
+                    if ok:
+                        if cancel.is_set():
+                            header = ""
+                            return
+                        set_status("Pushing to NAS collector...")
+                        try:
+                            pushed, msg = collector_push_cookie(header)
+                        except Exception as ex:
+                            pushed, msg = False, f"push failed ({type(ex).__name__})"
+                        if pushed:
+                            try:
+                                save_cookie(header.strip())
+                            except Exception as ex:
+                                log(f"  auto cookie: local cookie save failed ({type(ex).__name__})")
+                            header = ""
+                            log("  auto cookie: verified grok.com cookie pushed to the NAS collector")
+                            set_status("Cookie updated. Closing the sign-in window...")
+                            cleanup_chrome()
+                            self.root.after(0, finish_success)
+                            return
+                        header = ""
+                        text = "Push to NAS failed: " + msg + "  (retrying; or use Manual paste...)"
+                        log("  auto cookie: push to NAS failed")
+                        time.sleep(4.0)
+                    else:
+                        header = ""
+                        if why.startswith("not signed in"):
+                            if auth_fail_since is None:
+                                auth_fail_since = time.time()
+                            waited = int(time.time() - auth_fail_since)
+                            text = (f"Signed in to grok.com, waiting for grok.com to accept the usage session... "
+                                    f"{why}, {waited} s. If this continues, use Manual paste...")
+                        else:
+                            text = f"Checking sign-in... {why}"
+                if cancel.is_set():
+                    return
+                if text != last_text:
+                    set_status(text)
+                    last_text = text
+                for _ in range(9):
+                    if cancel.is_set():
+                        return
+                    time.sleep(0.2)
+
+        ttk.Button(btns, text="Cancel", command=do_cancel).pack(side="right")
+        ttk.Button(btns, text="Manual paste...", command=open_manual).pack(side="right", padx=(0, 8))
+        win.protocol("WM_DELETE_WINDOW", do_cancel)
+        threading.Thread(target=worker, daemon=True, name="grok-usage-auto-cookie").start()
+
+    def on_update_nas_cookie_manual(self, on_success=None) -> None:
         """Masked paste box; the cookie is pushed over SSH and never logged."""
         win = self.tk.Toplevel(self.root)
         win.title("Update collector cookie")
@@ -10515,6 +10753,11 @@ class UsageApp:
                 self._cookie_pushed_epoch = time.time()
                 self._update_cookie_alert()
                 self.root.after(800, close)
+                if on_success is not None:
+                    try:
+                        on_success()
+                    except Exception:
+                        pass
 
         ttk.Button(btns, text="Push to NAS", command=push).pack(side="right")
         ttk.Button(btns, text="Cancel", command=close).pack(side="right", padx=(0, 8))
