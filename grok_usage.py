@@ -1518,7 +1518,252 @@ def _save_cookie_if_new(value: str) -> None:
         save_cookie(value)
 
 
+# ------------------------------------------------ session renewal (added 2026-12-18)
+# grok.com session tokens (WorkosCursorSessionToken) last about 1 hour. When the
+# saved token is expired, GET /dashboard/usage answers 307 -> /dashboard/api/auth/login,
+# and that login endpoint uses WorkosCursorRefreshToken to set a fresh 1-hour
+# WorkosCursorSessionToken (plus SessionMeta / XaiOrigin) via Set-Cookie.
+# The same response also sends an empty WorkosCursorSessionToken for Path=/ to
+# delete an old root-path copy; that deletion must NOT wipe the new Path=/dashboard token.
+# Renewed cookies are saved back with save_cookie (overwrites the stored cookie).
+# Cookie values are never logged.
+
+RENEW_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/158.0.0.0 Safari/537.36"
+)
+RENEW_MARGIN_SEC = 300
+_renew_lock = threading.Lock()
+_renewed_cookie: str | None = None       # newest cookie obtained in this process
+_renew_failed_for: str | None = None     # cookie whose renewal failed (do not retry it every request)
+
+
+def _cookie_pairs(cookie: str) -> list[list[str]]:
+    pairs: list[list[str]] = []
+    for part in (cookie or "").split(";"):
+        part = part.strip()
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip():
+                pairs.append([k.strip(), v.strip()])
+    return pairs
+
+
+def _cookie_get(cookie: str, name: str) -> str | None:
+    for k, v in _cookie_pairs(cookie):
+        if k == name:
+            return v
+    return None
+
+
+def session_token_exp(cookie: str) -> float | None:
+    """Return the exp (epoch seconds) of WorkosCursorSessionToken, or None."""
+    from urllib.parse import unquote
+    tok = _cookie_get(cookie, "WorkosCursorSessionToken")
+    if not tok:
+        return None
+    segs = unquote(tok).split(".")
+    if len(segs) != 3:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(segs[1] + "=" * (-len(segs[1]) % 4)))
+        return float(payload["exp"])
+    except Exception:
+        return None
+
+
+def _exp_text(exp: float | None) -> str:
+    if not exp:
+        return "unknown"
+    try:
+        return datetime.fromtimestamp(exp, TZ).strftime("%Y-%m-%d %H:%M:%S ET")
+    except Exception:
+        return "unknown"
+
+
+def merge_set_cookies(cookie: str, set_cookies: list[str]) -> tuple[str, list[str]]:
+    """Merge Set-Cookie headers into a flat Cookie header. Returns (new header, changed names).
+    Empty / expired deletions are ignored when the same response also sets a non-empty
+    cookie of that name (path-scoped replacement); otherwise the cookie is removed."""
+    parsed = []
+    for sc in set_cookies or []:
+        if "=" not in sc.split(";", 1)[0]:
+            continue
+        name, val = sc.split(";", 1)[0].split("=", 1)
+        name, val = name.strip(), val.strip()
+        attrs = {}
+        for a in sc.split(";")[1:]:
+            a = a.strip()
+            if "=" in a:
+                ak, av = a.split("=", 1)
+                attrs[ak.strip().lower()] = av.strip()
+            else:
+                attrs[a.lower()] = ""
+        ma = attrs.get("max-age")
+        try:
+            ma_neg = ma is not None and int(ma) <= 0
+        except ValueError:
+            ma_neg = False
+        deletion = val == "" or ma_neg or "1970" in attrs.get("expires", "")
+        parsed.append((name, val, bool(deletion)))
+    replaced = {n for n, v, d in parsed if not d}
+    pairs = _cookie_pairs(cookie)
+    changed: list[str] = []
+    for name, val, deletion in parsed:
+        idx = next((i for i, p in enumerate(pairs) if p[0] == name), None)
+        if deletion:
+            if name in replaced:
+                continue
+            if idx is not None:
+                pairs.pop(idx)
+                if name not in changed:
+                    changed.append(name)
+            continue
+        if idx is None:
+            pairs.append([name, val])
+            changed.append(name)
+        elif pairs[idx][1] != val:
+            pairs[idx][1] = val
+            if name not in changed:
+                changed.append(name)
+    return "; ".join(f"{k}={v}" for k, v in pairs), changed
+
+
+def _set_cookie_list(resp) -> list[str]:
+    try:
+        return list(resp.raw.headers.getlist("Set-Cookie"))
+    except Exception:
+        v = resp.headers.get("Set-Cookie")
+        return [v] if v else []
+
+
+def _store_renewed_cookie(cookie: str) -> None:
+    """Remember a renewed cookie for this process and overwrite the saved cookie."""
+    global _renewed_cookie
+    _renewed_cookie = cookie
+    try:
+        save_cookie(cookie)
+    except Exception as ex:
+        log(f"  could not save renewed grok.com cookie ({type(ex).__name__})")
+
+
+def _try_refresh_grok_cookie(cookie_str: str) -> str | None:
+    """Ask grok.com to mint a new session token using the saved refresh token.
+    Returns the merged Cookie header with a fresh WorkosCursorSessionToken, or None."""
+    from urllib.parse import urljoin, urlsplit
+    url = "https://grok.com/dashboard/usage"
+    merged = cookie_str
+    changed_all: list[str] = []
+    sess = requests.Session()
+    for _hop in range(4):
+        headers = {
+            "Cookie": merged,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "User-Agent": RENEW_UA,
+        }
+        try:
+            r = sess.get(url, headers=headers, timeout=30, allow_redirects=False)
+        except requests.RequestException as exc:
+            log(f"  session renewal: network error ({type(exc).__name__})")
+            return None
+        merged, changed = merge_set_cookies(merged, _set_cookie_list(r))
+        changed_all += [c for c in changed if c not in changed_all]
+        got_fresh = "WorkosCursorSessionToken" in changed_all and (session_token_exp(merged) or 0) > time.time() + 60
+        if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("Location"):
+            nxt = urljoin(url, r.headers["Location"])
+            host = urlsplit(nxt).hostname or ""
+            if host != "grok.com":
+                log(f"  session renewal: redirected away from grok.com ({host}); refresh token probably no longer valid")
+                return None
+            if got_fresh:
+                break
+            url = nxt
+            continue
+        # The normal dashboard page is HTML too, so only real challenge markers count here.
+        low = (r.text or "")[:2000].lower()
+        if r.headers.get("cf-mitigated") or "just a moment" in low or "cf-chl" in low or "cf-browser-verification" in low:
+            log(f"  session renewal: grok.com returned a block or challenge page (Cloudflare, HTTP {r.status_code})")
+            return None
+        break
+    exp = session_token_exp(merged)
+    if "WorkosCursorSessionToken" in changed_all and exp and exp > time.time() + 60:
+        log(f"  session renewal ok: new WorkosCursorSessionToken valid until {_exp_text(exp)} (updated: {', '.join(changed_all)})")
+        return merged
+    log("  session renewal did not return a new session token")
+    return None
+
+
+def _renew_cookie(cookie: str, reason: str) -> str | None:
+    """Renew cookie once (serialized across the parallel live threads)."""
+    global _renew_failed_for
+    with _renew_lock:
+        if _renewed_cookie and _renewed_cookie != cookie:
+            exp = session_token_exp(_renewed_cookie)
+            if exp is None or exp > time.time() + 60:
+                return _renewed_cookie  # another thread already renewed it
+        if _renew_failed_for == cookie or not _cookie_get(cookie, "WorkosCursorRefreshToken"):
+            return None
+        log(f"  renewing grok.com session ({reason})")
+        fresh = _try_refresh_grok_cookie(cookie)
+        if fresh:
+            _store_renewed_cookie(fresh)
+            return fresh
+        _renew_failed_for = cookie
+        return None
+
+
+def _prepare_live_cookie(cookie: str) -> str:
+    """Use the newest renewed cookie and renew early when the session token is about to expire."""
+    global _renewed_cookie
+    if _renewed_cookie and _renewed_cookie != cookie:
+        e_in, e_mem = session_token_exp(cookie), session_token_exp(_renewed_cookie)
+        if e_in is None or e_mem is None or e_in > e_mem:
+            _renewed_cookie = None  # the saved cookie was replaced (e.g. Update cookie) with a newer one
+        else:
+            cookie = _renewed_cookie
+    exp = session_token_exp(cookie)
+    if exp is not None and exp - time.time() < RENEW_MARGIN_SEC and _cookie_get(cookie, "WorkosCursorRefreshToken"):
+        fresh = _renew_cookie(cookie, f"session token expires {_exp_text(exp)}")
+        if fresh:
+            cookie = fresh
+    return cookie
+
+
+def _absorb_response_cookies(cookie: str, resp) -> None:
+    """Save grok.com cookies that a normal API response refreshed via Set-Cookie."""
+    global _renewed_cookie
+    try:
+        scs = _set_cookie_list(resp)
+        if not scs:
+            return
+        merged, changed = merge_set_cookies(cookie, scs)
+        interesting = [c for c in changed if c.startswith("WorkosCursor") or c in ("sso", "sso-rw")]
+        if interesting and _cookie_get(merged, "WorkosCursorSessionToken"):
+            with _renew_lock:
+                if _renewed_cookie and _renewed_cookie != cookie and _renewed_cookie != merged:
+                    return  # a newer renewal exists; do not overwrite it with an older merge
+                _store_renewed_cookie(merged)
+    except Exception:
+        pass
+
+
+
 def _live_request(method: str, url: str, value: str, **kwargs):
+    kwargs["timeout"] = kwargs.get("timeout", 30)
+    value = _prepare_live_cookie(value)
+    result = _live_request_once(method, url, value, **dict(kwargs))
+    if result[0] is None and result[2] == "expired":
+        fresh = _renew_cookie(value, "grok.com refused the saved session")
+        if fresh:
+            value = fresh
+            result = _live_request_once(method, url, value, **dict(kwargs))
+    if result[0] is None and result[2] == "expired":
+        delete_cookie()
+        result = (None, result[1] + " The saved session was removed.", "expired")
+    return result
+
+
+def _live_request_once(method: str, url: str, value: str, **kwargs):
     if "usage-status" in url:
         sess_name = "live-status"
     elif "query-billing-items" in url:
@@ -1542,11 +1787,9 @@ def _live_request(method: str, url: str, value: str, **kwargs):
         if not isinstance(payload, (dict, list)):
             return None, f"{url.split('/')[-1]} unexpected JSON type {type(payload).__name__}", "error"
         _save_cookie_if_new(value)
+        _absorb_response_cookies(value, r)
         return payload, "ok", None
     kind, msg = classify_live_http(r.status_code, r.text, r.headers.get("content-type", ""))
-    if kind == "expired":
-        delete_cookie()
-        msg += " The saved session was removed."
     return None, msg, kind
 
 
